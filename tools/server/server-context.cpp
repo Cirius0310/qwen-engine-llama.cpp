@@ -271,8 +271,13 @@ struct server_batch {
 struct server_slot {
     int id;
 
-    // checkpoints (n_tokens) inside the prompt batch being built, taken by the decode itself, see ckpt_fold
-    std::vector<int64_t> ckpt_cuts;
+    // checkpoints inside the prompt batch being built, taken by the decode itself, see ckpt_fold
+    // n_tokens: the tokens the checkpoint covers, pos: the position of the next token (they differ after media)
+    struct ckpt_cut {
+        int64_t   n_tokens;
+        llama_pos pos;
+    };
+    std::vector<ckpt_cut> ckpt_cuts;
 
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
@@ -4469,19 +4474,19 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // checkpoints inside this batch instead of a split, see ckpt_fold
-                    const bool fold_ckpt = ckpt_fold && do_checkpoint && !has_mtmd && !input_tokens.has_mtmd;
+                    const bool fold_ckpt = ckpt_fold && do_checkpoint && !has_mtmd;
                     slot.ckpt_cuts.clear();
 
                     // the newest checkpoint, counting those to be taken inside this batch
                     auto last_ckpt_n_tokens = [&]() -> int64_t {
                         if (!slot.ckpt_cuts.empty()) {
-                            return slot.ckpt_cuts.back();
+                            return slot.ckpt_cuts.back().n_tokens;
                         }
                         return slot.prompt.checkpoints.empty() ? -1 : slot.prompt.checkpoints.back()->n_tokens;
                     };
                     auto add_cut = [&](int64_t n) {
-                        if (slot.ckpt_cuts.empty() || slot.ckpt_cuts.back() != n) {
-                            slot.ckpt_cuts.push_back(n);
+                        if (slot.ckpt_cuts.empty() || slot.ckpt_cuts.back().n_tokens != n) {
+                            slot.ckpt_cuts.push_back({ n, slot.prompt.tokens.pos_next(n) });
                         }
                     };
 
@@ -4737,11 +4742,11 @@ private:
                 cut_slot = &slot;
                 const llama_pos p1 = batch.tokens[off + batch.view.size() - 1].pos[0];
                 for (auto it = slot.ckpt_cuts.begin(); it != slot.ckpt_cuts.end(); ) {
-                    const llama_pos c = (llama_pos) *it;
+                    const llama_pos c = it->pos;
                     if (c == cut_p0) {
                         const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
                         const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
-                        create_checkpoint_at(slot, c, pos_min, pos_max, -1);
+                        create_checkpoint_at(slot, it->n_tokens, pos_min, pos_max, -1);
                         it = slot.ckpt_cuts.erase(it);
                     } else if (c > cut_p0 && c <= p1) {
                         cuts.push_back(c);
@@ -4846,7 +4851,7 @@ private:
             auto & slot = *cut_slot;
             const llama_pos p_end = batch.tokens[off + batch.view.size() - 1].pos[0] + 1;
             for (auto it = slot.ckpt_cuts.begin(); it != slot.ckpt_cuts.end(); ) {
-                const llama_pos c = (llama_pos) *it;
+                const llama_pos c = it->pos;
                 if (c <= cut_p0 || c > p_end) {
                     ++it;
                     continue;
@@ -4856,10 +4861,11 @@ private:
                 if (ok) {
                     const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
                     const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
-                    create_checkpoint_at(slot, c, pos_min, pos_max, inside ? c - cut_p0 - 1 : -1);
-                    SLT_INF(slot, "checkpoint at n_tokens = %d taken inside the batch (pos_min = %d, pos_max = %d)\n", c, pos_min, pos_max);
+                    // the tokens of a prompt batch are text with consecutive positions
+                    create_checkpoint_at(slot, it->n_tokens, pos_min, pos_max, inside ? c - cut_p0 - 1 : -1);
+                    SLT_INF(slot, "checkpoint at n_tokens = %" PRId64 " taken inside the batch (pos_min = %d, pos_max = %d)\n", it->n_tokens, pos_min, pos_max);
                 } else {
-                    SLT_WRN(slot, "the decode did not keep the state at n_tokens = %d, no checkpoint there\n", c);
+                    SLT_WRN(slot, "the decode did not keep the state at n_tokens = %" PRId64 ", no checkpoint there\n", it->n_tokens);
                 }
                 llama_state_cut_leave(ctx_tgt);
                 if (ctx_dft) {
