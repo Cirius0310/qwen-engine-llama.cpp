@@ -43,8 +43,17 @@ public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
+            ggml_backend_buffer_t reserve = nullptr);
     ~llama_moe_cache();
+
+    // hot mode (reserve != nullptr): the slots live in the layer-major prefill buffer of the model, every miss is
+    // computed on the CPU, and the cached experts are the most used ones by decayed counts, swapped in a few at a time
+    // the buffer is lent to prefills: hot_invalidate before it is overwritten, the next lookup refills the slots
+    bool hot() const;
+    void hot_invalidate();
+    // while held, graphs get no lookups: a prefill that stages its experts in the buffer can end with a ubatch of a few tokens
+    void hot_hold(bool hold);
 
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;

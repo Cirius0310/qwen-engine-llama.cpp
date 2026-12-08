@@ -520,6 +520,7 @@ private:
     void cut_capture_layer(int j, int il);
 
     // lm_buf holds decode experts (resident) or serves a layer-major prefill or the MTP staging (released)
+    static bool lm_hot_enabled();
     void lm_resident_acquire();
     void lm_resident_release();
 

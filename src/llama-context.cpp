@@ -604,6 +604,14 @@ llama_context::llama_context(
 
         lm_init();
 
+        // hot mode: between prefills the layer-major buffer holds the most used single experts (LLAMA_HOT_EXPERTS=0: whole layers)
+        if (lm_hot_enabled() && !model.no_alloc() && moe_cache == nullptr && model.lm_buf && lm_buft_dev != nullptr && model.lm_hot == nullptr) {
+            moe_cache = std::make_unique<llama_moe_cache>(model, false, backend_ptrs, backend_buft, 0, 1.0f, model.lm_buf.get());
+            if (moe_cache->hot()) {
+                model.lm_hot = moe_cache.get();
+            }
+        }
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -627,6 +635,10 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    if (moe_cache && model.lm_hot == moe_cache.get()) {
+        model.lm_hot = nullptr;
+    }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -2080,7 +2092,7 @@ bool llama_context::use_layer_major(uint32_t n_tokens, bool has_rows) const {
 
     return enabled && !has_rows && model.arch == LLM_ARCH_QWEN4EXP &&
         cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.embeddings && cparams.causal_attn &&
-        n_tokens > cparams.n_ubatch && moe_cache == nullptr && lm_buft_dev != nullptr && model.lm_buf != nullptr && lm_copy != nullptr &&
+        n_tokens > cparams.n_ubatch && (moe_cache == nullptr || moe_cache->hot()) && lm_buft_dev != nullptr && model.lm_buf != nullptr && lm_copy != nullptr &&
         // a group takes at least two ubatches: the residual streams of one are ~16 bytes per embedding value
         lm_arena_size >= 2*(size_t) cparams.n_ubatch*model.hparams.n_embd*24;
 }
@@ -2106,7 +2118,7 @@ void llama_context::lm_init() {
         return env == nullptr || atoi(env) != 0;
     }();
 
-    if (!enabled || model.arch != LLM_ARCH_QWEN4EXP || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || moe_cache) {
+    if (!enabled || model.arch != LLM_ARCH_QWEN4EXP || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || cparams.moe_cache_size > 0) {
         return;
     }
 
@@ -2178,7 +2190,8 @@ void llama_context::lm_init() {
     }
 
     // when no prefill uses it, the buffer holds the host experts of the last trunk layers, whole tensors from the end
-    if (model.lm_resident.empty()) {
+    // (in hot mode the MoE cache holds single experts there instead)
+    if (model.lm_resident.empty() && !lm_hot_enabled()) {
         const size_t cap = ggml_backend_buffer_get_size(model.lm_buf.get());
         size_t off = 0;
         bool full = false;
@@ -2201,6 +2214,14 @@ void llama_context::lm_init() {
         lm_slot_size/1024.0/1024.0, lm_arena_size/1024.0/1024.0);
 }
 
+bool llama_context::lm_hot_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_HOT_EXPERTS");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 void llama_context::lm_resident_acquire() {
     if (model.lm_resident_on || model.lm_resident.empty() || lm_gpu == nullptr) {
         return;
@@ -2218,6 +2239,10 @@ void llama_context::lm_resident_acquire() {
 }
 
 void llama_context::lm_resident_release() {
+    // the slots of the MoE cache in hot mode are overwritten next, it refills at its next lookup
+    if (model.lm_hot) {
+        model.lm_hot->hot_invalidate();
+    }
     if (!model.lm_resident_on) {
         return;
     }
@@ -2378,6 +2403,13 @@ bool llama_context::decode_layer_major(
         explicit running_guard(bool & flag) : flag(flag) { flag = true; }
         ~running_guard() { flag = false; }
     } guard(lm_running);
+
+    // the stager overwrites the slots of the MoE cache in hot mode, so no graph of this prefill may read them
+    struct hot_guard {
+        llama_moe_cache * hot;
+        explicit hot_guard(llama_moe_cache * hot) : hot(hot) { if (hot) { hot->hot_hold(true); } }
+        ~hot_guard() { if (hot) { hot->hot_hold(false); } }
+    } hold(model.lm_hot);
 
     // the graph of ubatch u is built and its leafs allocated, then its slices and crossing tensors are planned
     auto plan = [&](lm_ubatch_state & u) -> bool {
@@ -3924,7 +3956,7 @@ uint32_t llama_context::graph_max_nodes() const {
 
     // the MoE cache adds a lookup to each MoE layer, and a second expert path with a CPU share (up to ~16 tensors per layer),
     // which the per-tensor estimates above do not cover for models with few tensors per layer
-    if (cparams.moe_cache_size > 0) {
+    if (cparams.moe_cache_size > 0 || (model.arch == LLM_ARCH_QWEN4EXP && lm_hot_enabled())) {
         res += 32u*model.hparams.n_layer_all;
     }
 
