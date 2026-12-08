@@ -2789,6 +2789,12 @@ extern "C" {
 
     GGML_API void   ggml_graph_add_node(struct ggml_cgraph * cgraph, struct ggml_tensor * tensor);
 
+    // dst = nodes [i0, i1) of src; the sources outside this range become leafs
+    // the use counts are copied from src, so op fusion decides the same as for the full graph
+    GGML_API void   ggml_graph_slice(struct ggml_cgraph * src, int i0, int i1, struct ggml_cgraph * dst);
+    GGML_API int                   ggml_graph_n_leafs(struct ggml_cgraph * cgraph);
+    GGML_API struct ggml_tensor *  ggml_graph_leaf   (struct ggml_cgraph * cgraph, int i);
+
     GGML_API size_t ggml_graph_overhead(void);
     GGML_API size_t ggml_graph_overhead_custom(size_t size, bool grads);
 

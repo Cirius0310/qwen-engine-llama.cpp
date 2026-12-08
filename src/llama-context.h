@@ -131,6 +131,7 @@ struct llama_context {
 
     // h_nextn device buffer, see llama_set_embeddings_nextn_dev()
     bool set_embeddings_nextn_dev(bool value);
+    int32_t get_embeddings_nextn_dev_rows() const { return h_nextn_dev ? h_nextn_dev_rows : 0; }
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
 
@@ -160,6 +161,25 @@ struct llama_context {
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
                        ggml_status & ret);
+
+    // layer-major prefill: runs all the ubatches of mctx through one layer before the next layer,
+    // so the experts of a layer in host memory are uploaded once per batch instead of once per ubatch
+    // count_outputs is called for each ubatch before its graph is built, extract after its last layer
+    // returns false on failure, with ret set
+    bool decode_layer_major(
+            llama_memory_context_i * mctx,
+                    llm_graph_type   gtype,
+            const std::function<int32_t(const llama_ubatch &)> & count_outputs,
+            const std::function<void(const llama_ubatch &, const llm_graph_result *)> & extract,
+                       ggml_status & ret);
+
+    // whether decode() uses decode_layer_major() for a batch of n_tokens
+    bool use_layer_major(uint32_t n_tokens, bool has_rows) const;
+    bool use_mtp_stage(uint32_t n_tokens) const;
+
+    // the expert tensors of layer il; host_only: only those in host memory
+    std::vector<ggml_tensor *> lm_experts(int il, bool host_only) const;
+
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
@@ -424,10 +444,16 @@ private:
         std::vector<int32_t> ids_data;
         std::vector<bool>    used;
 
+        // bytes of host experts uploaded by the current graph, for LLAMA_EXPERT_STATS
+        size_t n_bytes_pageable = 0;
+        size_t n_bytes_pinned   = 0;
+
         void reset() {
             ids = nullptr;
             ids_data.clear();
             used.clear();
+            n_bytes_pageable = 0;
+            n_bytes_pinned   = 0;
         }
     };
 
@@ -463,6 +489,23 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // layer-major prefill, see lm_init: model.lm_buf holds the expert slot, then the arenas of the crossing tensors
+    // of a group of ubatches
+    ggml_backend_t             lm_gpu        = nullptr;
+    ggml_backend_buffer_type_t lm_buft_dev   = nullptr;
+    size_t                     lm_slot_size  = 0;     // both slots
+    size_t                     lm_slot_off[2] = { 0, 0 };
+    size_t                     lm_arena_size = 0;
+    ggml_backend_ptr           lm_copy;               // a stream of its own for the uploads
+    ggml_backend_event_ptr     lm_ev_free[2];         // a slot is free
+    bool lm_running = false;
+
+    void lm_init();
+
+    // lm_buf holds decode experts (resident) or serves a layer-major prefill or the MTP staging (released)
+    void lm_resident_acquire();
+    void lm_resident_release();
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
@@ -486,6 +529,8 @@ private:
     ggml_context_ptr        ctx_h_nextn_dev;
     ggml_backend_buffer_ptr buf_h_nextn_dev;
     ggml_tensor *           h_nextn_dev = nullptr;
+    uint32_t                h_nextn_dev_rows  = 0;     // batch rows, the free rows follow
+    bool                    h_nextn_dev_batch = false; // the current batch writes its rows to the device
     ggml_backend_dev_t      h_nextn_dev_dev = nullptr;
     ggml_backend_t          h_nextn_backend = nullptr;
     ggml_backend_event_ptr  ev_h_nextn_written;

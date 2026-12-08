@@ -299,6 +299,20 @@ static struct buffer_address ggml_dyn_tallocr_alloc(struct ggml_dyn_tallocr * al
     }
 #endif
 
+    {
+        static int peak_debug = -1;
+        if (peak_debug < 0) {
+            peak_debug = getenv("GGML_ALLOC_PEAK") != NULL;
+        }
+        if (peak_debug && addr.offset + size > chunk->max_size + 32*1024*1024) {
+            GGML_LOG_WARN("alloc peak %.1f MiB: %s %s %s [%lld,%lld,%lld,%lld] src0 %s src1 %s (%.1f MiB at %.1f)\n", (addr.offset + size)/1024.0/1024.0,
+                tensor ? tensor->name : "?", tensor ? ggml_op_desc(tensor) : "", tensor ? ggml_type_name(tensor->type) : "",
+                tensor ? (long long) tensor->ne[0] : 0, tensor ? (long long) tensor->ne[1] : 0, tensor ? (long long) tensor->ne[2] : 0, tensor ? (long long) tensor->ne[3] : 0,
+                tensor && tensor->src[0] ? tensor->src[0]->name : "-", tensor && tensor->src[1] ? tensor->src[1]->name : "-",
+                size/1024.0/1024.0, addr.offset/1024.0/1024.0);
+        }
+    }
+
     chunk->max_size = MAX(chunk->max_size, addr.offset + size);
 
     return addr;

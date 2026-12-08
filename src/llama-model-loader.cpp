@@ -1430,6 +1430,17 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             buft = ggml_backend_dev_buffer_type(cpu_dev);
         }
 
+        // experts in RAM are uploaded for every large batch, and pageable memory halves the upload speed
+        if (pin_experts && op == GGML_OP_MUL_MAT_ID && buft == ggml_backend_cpu_buffer_type()) {
+            for (const auto & [cur_dev, cur_buft] : *buft_list_cpu) {
+                if (cur_dev && cur_buft == ggml_backend_dev_host_buffer_type(cur_dev) &&
+                    weight_buft_supported(hparams, t_meta, scale_meta, op, cur_buft, cur_dev)) {
+                    buft = cur_buft;
+                    break;
+                }
+            }
+        }
+
         if (buft != buft_list->front().second) {
             if (n_tensors_moved == 0) {
                 first_tensor_moved_name = t_meta->name;

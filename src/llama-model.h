@@ -1038,6 +1038,22 @@ struct llama_model {
     bool no_alloc() const;
     bool no_host()  const;
 
+    // layer-major prefill: the device slot that the host experts of one layer are staged into, then the arenas
+    // of the target context; the MTP context stages its experts over all of it while the target context is idle
+    // the contexts use it one at a time and wait for the device after
+    mutable ggml_backend_buffer_ptr lm_buf;
+
+    // between prefills lm_buf holds the host experts of the last trunk layers for decoding, see llama_context::lm_resident_*
+    struct lm_resident_tensor {
+        ggml_tensor *         t;
+        void *                data;   // in host memory
+        ggml_backend_buffer_t buffer;
+        size_t                off;    // in lm_buf
+    };
+    mutable std::vector<lm_resident_tensor> lm_resident;
+    mutable bool                            lm_resident_on      = false;
+    mutable ggml_backend_t                  lm_resident_backend = nullptr; // the stream that uploaded and reads them
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
     // total number of parameters in the model

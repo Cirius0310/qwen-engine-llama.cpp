@@ -7941,6 +7941,55 @@ void ggml_graph_add_node(struct ggml_cgraph * cgraph, struct ggml_tensor * tenso
     cgraph->n_nodes++;
 }
 
+static void ggml_graph_slice_insert(struct ggml_cgraph * src, struct ggml_cgraph * dst, struct ggml_tensor * t) {
+    const size_t di = ggml_hash_insert(&dst->visited_hash_set, t);
+    GGML_ASSERT(di != GGML_HASHSET_FULL);
+    const size_t si = ggml_hash_find(&src->visited_hash_set, t);
+    const bool in_src = si != GGML_HASHSET_FULL && ggml_bitset_get(src->visited_hash_set.used, si);
+    dst->use_counts[di] = in_src ? src->use_counts[si] : 0;
+}
+
+void ggml_graph_slice(struct ggml_cgraph * src, int i0, int i1, struct ggml_cgraph * dst) {
+    GGML_ASSERT(0 <= i0 && i0 <= i1 && i1 <= src->n_nodes);
+    GGML_ASSERT(dst->size >= i1 - i0);
+
+    ggml_graph_clear(dst);
+    dst->order = src->order;
+
+    for (int i = i0; i < i1; i++) {
+        struct ggml_tensor * node = src->nodes[i];
+        ggml_graph_slice_insert(src, dst, node);
+        dst->nodes[dst->n_nodes++] = node;
+    }
+
+    for (int i = 0; i < dst->n_nodes; i++) {
+        struct ggml_tensor * node = dst->nodes[i];
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            struct ggml_tensor * s = node->src[j];
+            if (s == NULL || ggml_hash_contains(&dst->visited_hash_set, s)) {
+                continue;
+            }
+            GGML_ASSERT(dst->n_leafs < dst->size);
+            ggml_graph_slice_insert(src, dst, s);
+            dst->leafs[dst->n_leafs++] = s;
+        }
+    }
+}
+
+int ggml_graph_n_leafs(struct ggml_cgraph * cgraph) {
+    return cgraph->n_leafs;
+}
+
+struct ggml_tensor * ggml_graph_leaf(struct ggml_cgraph * cgraph, int i) {
+    if (i < 0) {
+        GGML_ASSERT(cgraph->n_leafs + i >= 0);
+        return cgraph->leafs[cgraph->n_leafs + i];
+    }
+
+    GGML_ASSERT(i < cgraph->n_leafs);
+    return cgraph->leafs[i];
+}
+
 struct ggml_tensor * ggml_graph_get_tensor(const struct ggml_cgraph * cgraph, const char * name) {
     for (int i = 0; i < cgraph->n_leafs; i++) {
         struct ggml_tensor * leaf = cgraph->leafs[i];

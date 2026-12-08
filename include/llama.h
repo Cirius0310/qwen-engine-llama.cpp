@@ -365,6 +365,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool pin_experts;     // keep MoE expert weights that stay in RAM in pinned memory, also with mmap
     };
 
     struct llama_sampler_seq_config {
@@ -1217,6 +1218,10 @@ extern "C" {
     // row n_batch + s is free for the caller, e.g. for seq s (see llama_set_embeddings_nextn_rows()).
     // Returns false if the buffer cannot be used, the rows are then extracted to host memory.
     LLAMA_API bool llama_set_embeddings_nextn_dev(struct llama_context * ctx, bool value);
+
+    // The batch rows of the h_nextn device buffer: a decode of more tokens extracts its rows to host memory instead,
+    // and the free rows for the caller start here. 0 without the device buffer.
+    LLAMA_API int32_t llama_get_embeddings_nextn_dev_rows(const struct llama_context * ctx);
 
     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);

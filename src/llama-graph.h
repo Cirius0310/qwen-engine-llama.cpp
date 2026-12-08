@@ -1065,6 +1065,9 @@ public:
 
     std::vector<ggml_tensor *> t_layer_inp;
 
+    // gf node count at the end of each layer, for layer-major prefill (qwen4exp)
+    std::vector<int32_t> layer_node_end;
+
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
     std::vector<ggml_tensor *> t_sampled_logits;

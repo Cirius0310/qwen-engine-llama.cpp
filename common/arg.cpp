@@ -2430,6 +2430,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_NO_HOST"));
     add_opt(common_arg(
+        {"--pin-experts"},
+        "keep the MoE experts that stay in RAM in pinned memory, also with mmap, so large batches upload them faster; the other weights stay mmap'd",
+        [](common_params & params) {
+            params.pin_experts = true;
+        }
+    ).set_env("LLAMA_ARG_PIN_EXPERTS"));
+    add_opt(common_arg(
         {"-ctk", "--cache-type-k"}, "TYPE",
         string_format(
             "KV cache data type for K\n"

@@ -3191,6 +3191,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * k_cur,
                     ggml_tensor * v_cur,
                     ggml_tensor * sel,
+  const std::function<ggml_tensor *(int64_t, int64_t)> & sel_rows,
+                        int64_t   chunk,
                         int64_t   n_sel,
                           float   kq_scale,
                             int   il);
@@ -3198,12 +3200,40 @@ struct llama_model_qwen4exp : public llama_model_base {
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
 
-        // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
-        ggml_tensor * build_qsa_sel(
+        // QSA: the indexer query and the pooled keys, after the keys of the ubatch are written
+        struct qsa_idx {
+            ggml_tensor * q      = nullptr;
+            ggml_tensor * pooled = nullptr;
+        };
+        qsa_idx build_qsa_idx(
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
+                            int   il);
+
+        void build_qsa_score(
+          llm_graph_input_kpool * inp_kpool,
+                const qsa_idx   & idx,
+                        int64_t   t0,
+                        int64_t   nt,
+                  ggml_tensor *   & score,
+                  ggml_tensor *   & top_k,
+                            int   il);
+
+        ggml_tensor * build_qsa_sel_rows(
+          llm_graph_input_kpool * inp_kpool,
+                const qsa_idx   & idx,
+                        int64_t   t0,
+                        int64_t   nt,
+                            int   il);
+
+        int64_t qsa_chunk_size(const llm_graph_input_kpool * inp_kpool) const;
+
+        // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
+        ggml_tensor * build_qsa_sel(
+          llm_graph_input_kpool * inp_kpool,
+                const qsa_idx   & idx,
                             int   il);
 
         ggml_tensor * build_layer_attn_linear(
