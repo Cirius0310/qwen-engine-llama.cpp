@@ -359,6 +359,7 @@ llama_context::llama_context(
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.lm_arena_mib        = params.lm_arena_mib;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -2145,7 +2146,8 @@ void llama_context::lm_init() {
     lm_slot_off[0] = 0;
     lm_slot_off[1] = GGML_PAD(slot_size, 4096);
     lm_slot_size  = 2*GGML_PAD(slot_size, 4096);
-    lm_arena_size = std::max((size_t) (env_arena ? atoll(env_arena) : 768) * 1024 * 1024, mtp_size > lm_slot_size ? mtp_size - lm_slot_size : 0);
+    const size_t arena_mib = env_arena ? (size_t) atoll(env_arena) : cparams.lm_arena_mib ? cparams.lm_arena_mib : 768;
+    lm_arena_size = std::max(arena_mib * 1024 * 1024, mtp_size > lm_slot_size ? mtp_size - lm_slot_size : 0);
     lm_arena_size = GGML_PAD(lm_arena_size, 4096);
 
     if (model.no_alloc()) {
@@ -5518,6 +5520,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.lm_arena_mib                =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

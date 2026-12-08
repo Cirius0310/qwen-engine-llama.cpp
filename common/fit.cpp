@@ -732,6 +732,31 @@ static void common_params_fit_impl(
             global_surplus_cpu_moe -= int64_t(dmds_cpu_moe[id].mb.total()) + margins[id];
         }
 
+        // the layer-major prefill arenas (default 768 MiB) shrink before any dense weight leaves the GPU: dense
+        // weights on the CPU cost far more in every decode step than fewer ubatches per layer-major group
+        if (global_surplus_cpu_moe <= 0 && cparams->lm_arena_mib == 0) {
+            constexpr int64_t arena_default = 768, arena_min = 256;
+            const int64_t arena = arena_default - (-global_surplus_cpu_moe + MiB - 1)/MiB - 32;
+            if (arena >= arena_min) {
+                cparams->lm_arena_mib = (uint32_t) arena;
+                dmds_t dmds_arena = common_get_device_memory_data_impl(
+                    paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                add_extra_memory(dmds_arena);
+                int64_t surplus = 0;
+                for (size_t id = 0; id < nd; id++) {
+                    surplus += dmds_arena[id].free;
+                    surplus -= int64_t(dmds_arena[id].mb.total()) + margins[id];
+                }
+                if (surplus > global_surplus_cpu_moe) {
+                    LOG_INF("%s: layer-major prefill arenas lowered to %" PRId64 " MiB so that the dense weights fit in device memory\n",
+                        __func__, arena);
+                    global_surplus_cpu_moe = surplus;
+                } else {
+                    cparams->lm_arena_mib = 0; // no layer-major buffer, nothing gained
+                }
+            }
+        }
+
         if (global_surplus_cpu_moe > 0) {
             LOG_TRC("%s: with only dense weights in device memory there is a total surplus of %" PRId64 " MiB\n",
                 __func__, global_surplus_cpu_moe/MiB);
@@ -783,7 +808,9 @@ static void common_params_fit_impl(
         std::vector<ngl_t> ngl_per_device_high = ngl_per_device;
         ngl_per_device_high[id].n_layer = n_unassigned;
         if (hp_nex > 0) {
-            ngl_per_device_high[id].n_part = size_t(id) < nd - 1 ? ngl_per_device_high[id].n_layer : ngl_per_device_high[id].n_layer - 1;
+            // all layers dense-only: the output layer has no experts, the pattern of its index matches nothing
+            // (upstream keeps one layer full here, but full layers come first, so that was the first trunk layer)
+            ngl_per_device_high[id].n_part = ngl_per_device_high[id].n_layer;
         }
         if (ngl_per_device_high[id].n_layer > 0) {
             std::vector<int64_t> mem_high = get_memory_for_layers(__func__, ngl_per_device_high, overflow_bufts);
@@ -799,8 +826,7 @@ static void common_params_fit_impl(
                     std::vector<ngl_t> ngl_per_device_test = ngl_per_device;
                     ngl_per_device_test[id].n_layer += step_size;
                     if (hp_nex) {
-                        ngl_per_device_test[id].n_part += size_t(id) == nd - 1 && ngl_per_device_test[id].n_part == 0 ?
-                            step_size - 1 : step_size; // the first layer is the output layer which must always be full
+                        ngl_per_device_test[id].n_part += step_size; // all dense-only, see ngl_per_device_high above
                     }
                     const std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts);
 
@@ -945,7 +971,9 @@ static void common_params_fit_impl(
                     LOG_TRC("%s: set ngl_per_device[%zu].(n_layer, n_part, overflow_type)=(%" PRIu32 ", %" PRIu32 ", GATE), id_dense_start=%zu\n",
                         __func__, id, ngl_per_device[id].n_layer, ngl_per_device[id].n_part, id_dense_start);
                 }
-            } else {
+            } else if (id_dense_start != (size_t) id) {
+                // only when a layer really moves here from the next device: on the same device, ATTN would just put
+                // the router and the shared expert of the first layer in system memory
                 ngl_per_device_test[id].overflow_type = LAYER_FRACTION_ATTN;
                 LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_ATTN\n", __func__);
                 mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);

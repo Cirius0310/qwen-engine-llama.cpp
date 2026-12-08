@@ -409,6 +409,7 @@ extern "C" {
 
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+        uint32_t lm_arena_mib;      // arenas of the layer-major prefill buffer in MiB, 0 = default (768); fitting lowers it before dense weights leave the GPU
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
