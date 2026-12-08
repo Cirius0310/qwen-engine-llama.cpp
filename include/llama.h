@@ -1223,6 +1223,15 @@ extern "C" {
     // and the free rows for the caller start here. 0 without the device buffer.
     LLAMA_API int32_t llama_get_embeddings_nextn_dev_rows(const struct llama_context * ctx);
 
+    // Checkpoints inside one decode, for a batch of one sequence: the next llama_decode() ends a ubatch right before each
+    // of these positions and keeps the recurrent state there. After that decode, llama_state_cut_enter(ctx, pos) makes the
+    // memory read as it did right after position pos - 1 (llama_state_seq_get_*_ext with LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY,
+    // llama_memory_seq_pos_min/max), until llama_state_cut_leave(). Do not decode in between.
+    // llama_set_state_cuts returns false if the memory of ctx cannot keep such states (n_pos may be 0 to ask).
+    LLAMA_API bool llama_set_state_cuts (struct llama_context * ctx, const llama_pos * pos, int32_t n_pos);
+    LLAMA_API bool llama_state_cut_enter(struct llama_context * ctx, llama_pos pos);
+    LLAMA_API void llama_state_cut_leave(struct llama_context * ctx);
+
     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);

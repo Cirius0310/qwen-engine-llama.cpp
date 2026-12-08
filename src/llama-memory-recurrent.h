@@ -131,6 +131,29 @@ public:
     std::vector<ggml_tensor *> spv_l;
     std::vector<ggml_tensor *> spgb_l;
 
+    // the state right after one ubatch of a batch, kept while the batch goes on (see llama_set_state_cuts)
+    struct snapshot {
+        llama_pos pos = -1; // the ubatch ends right before this position
+
+        bool has_meta = false;
+        std::vector<mem_cell> cells;
+        std::vector<uint32_t> rs_idx;
+
+        // per layer: the bytes of its state tensors, in layer_tensors() order
+        std::vector<std::vector<uint8_t>> data;
+        std::vector<bool>                 has_layer;
+    };
+
+    // the state tensors of a layer (none for a layer without recurrent state)
+    std::vector<ggml_tensor *> layer_tensors(int32_t il) const;
+
+    void snap_meta (snapshot & snap) const;
+    void snap_layer(snapshot & snap, int32_t il) const; // the device must be done with the layer
+    bool snap_complete(const snapshot & snap) const;
+
+    // exchange the snapshot and the current state: twice restores both
+    void snap_swap(snapshot & snap);
+
 private:
     //const llama_model & model;
     const llama_hparams & hparams;

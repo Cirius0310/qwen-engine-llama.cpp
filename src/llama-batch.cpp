@@ -51,6 +51,7 @@ bool llama_batch_allocr::init(
         const llama_vocab & vocab,
         bool output_all) {
     clear();
+    cut.clear();
 
     this->vocab        = &vocab;
     this->n_embd       = batch_inp.n_embd > 0 ? batch_inp.n_embd : batch_inp.n_embd_inp;
@@ -678,6 +679,17 @@ llama_pos llama_batch_allocr::seq_pos_max(llama_seq_id seq_id) const {
     return seq_pos[seq_id].empty() ? -1 : *seq_pos[seq_id].rbegin();
 }
 
+void llama_batch_allocr::set_cuts(const std::vector<int32_t> & idxs) {
+    cut.assign(batch.n_tokens, false);
+    for (const int32_t i : idxs) {
+        GGML_ASSERT(i >= 0 && i < batch.n_tokens);
+        cut[i] = true;
+    }
+    if (idxs.empty()) {
+        cut.clear();
+    }
+}
+
 void llama_batch_allocr::split_reset() {
     out_ids.clear();
 
@@ -813,6 +825,14 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 
         if  ((idxs_per_seq[0].size() + 1)*n_seqs > n_ubatch) {
             break;
+        }
+
+        // a cut starts the next ubatch
+        if (n_seqs == 1 && !cut.empty()) {
+            const auto & idxs = seq_set_map[cur_seq_set[0]];
+            if (cur_idx[0] < (int32_t) idxs.size() && cut[idxs[cur_idx[0]]]) {
+                break;
+            }
         }
     }
 

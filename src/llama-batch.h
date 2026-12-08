@@ -206,6 +206,9 @@ public:
     // call once before splitting the batch to reset the internal state
     void split_reset();
 
+    // split_equal of a batch of one sequence starts a ubatch at each of these batch indices (cleared by init())
+    void set_cuts(const std::vector<int32_t> & idxs);
+
     // simple split, unknown number of sequence sets of unequal lengths
     llama_ubatch split_simple(uint32_t n_ubatch);
 
@@ -290,6 +293,9 @@ private:
 
     // used[i] indicates if token i has already been used in a previous ubatch
     std::vector<bool> used;
+
+    // cut[i]: a ubatch starts at token i, see set_cuts()
+    std::vector<bool> cut;
 
     int debug;
 };

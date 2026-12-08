@@ -215,6 +215,11 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // (optional) the state get_state() would return had the last processed batch ended after batch index i_batch,
+    // for checkpoints inside a batch (see llama_set_state_cuts); supports_state_at() says whether it can
+    virtual bool supports_state_at() const { return false; }
+    virtual bool get_state_at(llama_seq_id /*seq_id*/, int32_t /*i_batch*/, std::vector<uint8_t> & /*data*/) const { return false; }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -2445,6 +2450,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // the pending row after batch index i is the target's h_nextn row i, see process()
+    bool supports_state_at() const override {
+        return !is_mem_shared && !chain_heads;
+    }
+
+    bool get_state_at(llama_seq_id seq_id, int32_t i_batch, std::vector<uint8_t> & data) const override {
+        if (!supports_state_at() || seq_id < 0 || seq_id >= (llama_seq_id) n_seq || i_batch < 0) {
+            return false;
+        }
+
+        const size_t row_bytes = (size_t) n_embd * sizeof(float);
+        data.resize(row_bytes);
+        if (dev_batch) {
+            return llama_get_embeddings_nextn_rows(params.ctx_tgt, i_batch, 1, (float *) data.data());
+        }
+        const float * h = llama_get_embeddings_nextn_ith(params.ctx_tgt, i_batch);
+        if (h == nullptr) {
+            return false;
+        }
+        std::memcpy(data.data(), h, row_bytes);
+        return true;
+    }
+
     void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
@@ -3699,6 +3727,34 @@ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id
 
     for (auto & impl : spec->impls) {
         if (impl->get_state(seq_id, data)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool common_speculative_supports_state_at(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return true;
+    }
+
+    for (const auto & impl : spec->impls) {
+        if (!impl->supports_state_at()) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool common_speculative_get_state_at(common_speculative * spec, llama_seq_id seq_id, int32_t i_batch, std::vector<uint8_t> & data) {
+    if (spec == nullptr) {
+        return false;
+    }
+
+    for (auto & impl : spec->impls) {
+        if (impl->get_state_at(seq_id, i_batch, data)) {
             return true;
         }
     }

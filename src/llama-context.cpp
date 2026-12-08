@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -1936,6 +1937,8 @@ struct lm_ubatch_state {
     ggml_backend_buffer_ptr buf_host;  // crossing tensors computed on the CPU
     size_t arena_off  = 0;             // in the arena pool: crossing tensors computed on the GPU
     size_t arena_size = 0;
+
+    int cut = -1; // the state after this ubatch is kept, see llama_set_state_cuts()
 };
 
 struct lm_staged {
@@ -2236,6 +2239,71 @@ bool llama_context::use_mtp_stage(uint32_t n_tokens) const {
         n_tokens > cparams.n_ubatch && moe_cache == nullptr;
 }
 
+llama_memory_recurrent * llama_context::mem_recr() const {
+    if (auto * h = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+        return h->get_mem_recr();
+    }
+    return dynamic_cast<llama_memory_recurrent *>(memory.get());
+}
+
+bool llama_context::set_state_cuts(const llama_pos * pos, int32_t n_pos) {
+    cut_pos_next.clear();
+    if (mem_recr() == nullptr) {
+        return false;
+    }
+    if (n_pos > 0) {
+        cut_pos_next.assign(pos, pos + n_pos);
+    }
+    return true;
+}
+
+int llama_context::cut_of(const llama_ubatch & ubatch) const {
+    if (cut_snaps.empty() || ubatch.n_tokens == 0) {
+        return -1;
+    }
+    const llama_pos pos_end = ubatch.pos[ubatch.n_tokens - 1] + 1;
+    for (size_t j = 0; j < cut_snaps.size(); ++j) {
+        if (cut_snaps[j].pos == pos_end) {
+            return (int) j;
+        }
+    }
+    return -1;
+}
+
+void llama_context::cut_capture_layer(int j, int il) {
+    auto * rs = mem_recr();
+    if (rs == nullptr || rs->layer_tensors(il).empty()) {
+        return;
+    }
+    ggml_backend_sched_synchronize(sched.get());
+    rs->snap_layer(cut_snaps[j], il);
+}
+
+bool llama_context::state_cut_enter(llama_pos pos) {
+    GGML_ASSERT(cut_entered < 0);
+    auto * rs = mem_recr();
+    if (rs == nullptr) {
+        return false;
+    }
+    for (size_t j = 0; j < cut_snaps.size(); ++j) {
+        if (cut_snaps[j].pos == pos && rs->snap_complete(cut_snaps[j])) {
+            synchronize();
+            rs->snap_swap(cut_snaps[j]);
+            cut_entered = (int32_t) j;
+            return true;
+        }
+    }
+    return false;
+}
+
+void llama_context::state_cut_leave() {
+    if (cut_entered < 0) {
+        return;
+    }
+    mem_recr()->snap_swap(cut_snaps[cut_entered]);
+    cut_entered = -1;
+}
+
 bool llama_context::decode_layer_major(
         llama_memory_context_i * mctx,
                 llm_graph_type   gtype,
@@ -2488,6 +2556,11 @@ bool llama_context::decode_layer_major(
             return false;
         }
 
+        // the recurrent state of layer s after this ubatch, before the next ubatch overwrites it
+        if (u.cut >= 0) {
+            cut_capture_layer(u.cut, s);
+        }
+
         return true;
     };
 
@@ -2551,6 +2624,11 @@ bool llama_context::decode_layer_major(
             LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
             unstage();
             return false;
+        }
+
+        u.cut = cut_of(u.ubatch);
+        if (u.cut >= 0) {
+            mem_recr()->snap_meta(cut_snaps[u.cut]);
         }
 
         u.res = std::make_unique<llm_graph_result>(max_nodes);
@@ -2979,6 +3057,43 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_ERROR("%s: n_tokens = %u exceeds n_batch = %u\n",
                 __func__, n_tokens_all, cparams.n_batch);
         return -1;
+    }
+
+    // checkpoints inside this batch: a ubatch ends right before each position, its recurrent state is kept
+    GGML_ASSERT(cut_entered < 0 && "llama_state_cut_leave() was not called");
+    cut_snaps.clear();
+    if (!cut_pos_next.empty()) {
+        const std::vector<llama_pos> cuts = std::move(cut_pos_next);
+        cut_pos_next.clear();
+
+        const auto & b = balloc->get_batch();
+        auto * rs = mem_recr();
+
+        // split_equal keeps the trailing tokens of a sequence for the rollback in one ubatch
+        const int32_t n_keep_tail = rs && rs->n_rs_seq > 0 ? (int32_t) rs->n_rs_seq + 1 : 0;
+
+        bool one_seq = rs != nullptr && !embd_all;
+        for (int32_t i = 0; one_seq && i < b.n_tokens; ++i) {
+            one_seq = b.n_seq_id[i] == 1 && b.seq_id[i][0] == b.seq_id[0][0];
+        }
+
+        std::vector<int32_t> idxs;
+        for (const llama_pos p : cuts) {
+            int32_t idx = -1;
+            for (int32_t i = 0; one_seq && i < b.n_tokens; ++i) {
+                if (b.pos[i] == p) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx <= 0 || b.n_tokens - idx < n_keep_tail) {
+                LLAMA_LOG_WARN("%s: cannot keep the state at pos %d in this batch\n", __func__, p);
+                continue;
+            }
+            idxs.push_back(idx);
+            cut_snaps.emplace_back().pos = p;
+        }
+        balloc->set_cuts(idxs);
     }
 
     if (llm_graph_pools_spans(cparams) && balloc->get_n_spans() > LLAMA_MAX_POOL_SPANS) {
@@ -3417,6 +3532,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
             if (!res) {
                 return on_failure(ubatch, status);
+            }
+
+            // keep the recurrent state after this ubatch, see llama_set_state_cuts()
+            if (const int j = cut_of(ubatch); j >= 0) {
+                auto * rs = mem_recr();
+                rs->snap_meta(cut_snaps[j]);
+                for (int il = 0; il < (int) rs->r_l.size(); ++il) {
+                    cut_capture_layer(j, il);
+                }
             }
 
             extract(ubatch, res);
@@ -5685,6 +5809,18 @@ void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
 
 bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
     return ctx->set_embeddings_nextn_dev(value);
+}
+
+bool llama_set_state_cuts(llama_context * ctx, const llama_pos * pos, int32_t n_pos) {
+    return ctx->set_state_cuts(pos, n_pos);
+}
+
+bool llama_state_cut_enter(llama_context * ctx, llama_pos pos) {
+    return ctx->state_cut_enter(pos);
+}
+
+void llama_state_cut_leave(llama_context * ctx) {
+    ctx->state_cut_leave();
 }
 
 int32_t llama_get_embeddings_nextn_dev_rows(const llama_context * ctx) {

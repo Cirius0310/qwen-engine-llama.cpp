@@ -7,6 +7,7 @@
 #include "llama-adapter.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
+#include "llama-memory-recurrent.h"
 #include "llama-moe-cache.h"
 
 #include "ggml-cpp.h"
@@ -132,6 +133,11 @@ struct llama_context {
     // h_nextn device buffer, see llama_set_embeddings_nextn_dev()
     bool set_embeddings_nextn_dev(bool value);
     int32_t get_embeddings_nextn_dev_rows() const { return h_nextn_dev ? h_nextn_dev_rows : 0; }
+
+    // checkpoints inside a decode, see llama_set_state_cuts()
+    bool set_state_cuts(const llama_pos * pos, int32_t n_pos);
+    bool state_cut_enter(llama_pos pos);
+    void state_cut_leave();
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
 
@@ -501,6 +507,17 @@ private:
     bool lm_running = false;
 
     void lm_init();
+
+    // checkpoints inside a decode: the positions for the next one, the states kept by the last one
+    std::vector<llama_pos>                         cut_pos_next;
+    std::vector<llama_memory_recurrent::snapshot>  cut_snaps;
+    int32_t                                        cut_entered = -1;
+
+    llama_memory_recurrent * mem_recr() const;
+
+    // the snapshot a ubatch ends at, or -1
+    int  cut_of(const llama_ubatch & ubatch) const;
+    void cut_capture_layer(int j, int il);
 
     // lm_buf holds decode experts (resident) or serves a layer-major prefill or the MTP staging (released)
     void lm_resident_acquire();

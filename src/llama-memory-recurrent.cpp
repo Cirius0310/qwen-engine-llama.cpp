@@ -843,6 +843,89 @@ size_t llama_memory_recurrent::size_p_bytes() const {
     return size_p_bytes;
 }
 
+std::vector<ggml_tensor *> llama_memory_recurrent::layer_tensors(int32_t il) const {
+    std::vector<ggml_tensor *> res;
+    for (const auto * v : { &r_l, &s_l, &p_l, &spk_l, &spv_l, &spgb_l }) {
+        if ((size_t) il < v->size() && (*v)[il] != nullptr) {
+            res.push_back((*v)[il]);
+        }
+    }
+    return res;
+}
+
+void llama_memory_recurrent::snap_meta(snapshot & snap) const {
+    snap.has_meta = true;
+    snap.cells    = cells;
+    snap.rs_idx   = rs_idx;
+}
+
+void llama_memory_recurrent::snap_layer(snapshot & snap, int32_t il) const {
+    const auto ts = layer_tensors(il);
+    if (ts.empty()) {
+        return;
+    }
+
+    if (snap.data.empty()) {
+        snap.data.resize(r_l.size());
+        snap.has_layer.assign(r_l.size(), false);
+    }
+
+    size_t size = 0;
+    for (const auto * t : ts) {
+        size += ggml_nbytes(t);
+    }
+
+    auto & buf = snap.data[il];
+    buf.resize(size);
+
+    size_t off = 0;
+    for (const auto * t : ts) {
+        ggml_backend_tensor_get(t, buf.data() + off, 0, ggml_nbytes(t));
+        off += ggml_nbytes(t);
+    }
+    snap.has_layer[il] = true;
+}
+
+bool llama_memory_recurrent::snap_complete(const snapshot & snap) const {
+    if (!snap.has_meta) {
+        return false;
+    }
+    for (size_t il = 0; il < r_l.size(); ++il) {
+        if (layer_tensors(il).empty()) {
+            continue;
+        }
+        if (snap.has_layer.size() <= il || !snap.has_layer[il]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void llama_memory_recurrent::snap_swap(snapshot & snap) {
+    GGML_ASSERT(snap_complete(snap));
+
+    std::swap(cells,  snap.cells);
+    std::swap(rs_idx, snap.rs_idx);
+
+    std::vector<uint8_t> cur;
+    for (size_t il = 0; il < snap.data.size(); ++il) {
+        if (!snap.has_layer[il]) {
+            continue;
+        }
+        auto & buf = snap.data[il];
+        cur.resize(buf.size());
+
+        size_t off = 0;
+        for (auto * t : layer_tensors(il)) {
+            ggml_backend_tensor_get(t, cur.data() + off, 0, ggml_nbytes(t));
+            ggml_backend_tensor_set(t, buf.data() + off, 0, ggml_nbytes(t));
+            off += ggml_nbytes(t);
+        }
+        GGML_ASSERT(off == buf.size());
+        std::swap(buf, cur);
+    }
+}
+
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     GGML_UNUSED(flags);
 

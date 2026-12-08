@@ -99,6 +99,11 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
 
+// (optional) the state as common_speculative_get_state() would return it had the last processed batch ended after batch index i_batch
+// supports_state_at: whether every implementation can tell (true without speculative decoding)
+bool common_speculative_supports_state_at(const common_speculative * spec);
+bool common_speculative_get_state_at(common_speculative * spec, llama_seq_id seq_id, int32_t i_batch, std::vector<uint8_t> & data);
+
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);
 
