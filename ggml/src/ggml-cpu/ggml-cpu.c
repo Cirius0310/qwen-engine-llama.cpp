@@ -49,6 +49,7 @@
 
 #ifdef GGML_USE_LLAMAFILE
 #include "llamafile/sgemm.h"
+#include "mmid-q8.h"
 #endif
 
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
@@ -1690,42 +1691,66 @@ static void ggml_compute_forward_mul_mat_id_scale(
     }
 }
 
-// MUL_MAT_ID of a batch through llamafile's tiled GEMM: the quantized src1 rows of each expert are gathered next to
-// each other, every expert is one GEMM into a grouped output, which is scattered back to dst.
-// GGML_CPU_MMID_GEMM=0 turns it off, GGML_CPU_MMID_GEMM_MIN sets the smallest batch (tokens) that takes it (default 32).
+// MUL_MAT_ID of a batch as one GEMM per expert: the quantized src1 rows of each expert are gathered next to each
+// other, each expert's product goes to a grouped output, which is scattered back to dst.
+// GGML_CPU_MMID_GEMM: 1 (default) the AVX2 kernel of mmid-q8.cpp, 2 llamafile's tinyBLAS, 0 off (one vec_dot per
+// row and token); GGML_CPU_MMID_GEMM_MIN sets the smallest batch (tokens) that takes it (default 32).
+static int ggml_mmid_gemm_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char * env = getenv("GGML_CPU_MMID_GEMM");
+        mode = env ? atoi(env) : 1;
+    }
+    return mode;
+}
+
 static int64_t ggml_mmid_gemm_min_tokens(void) {
     static int64_t v = -2;
     if (v == -2) {
-        const char * on  = getenv("GGML_CPU_MMID_GEMM");
         const char * min = getenv("GGML_CPU_MMID_GEMM_MIN");
-        v = (on && atoi(on) == 0) ? -1 : (min ? atoll(min) : 32);
+        v = min ? atoll(min) : 32;
     }
     return v;
 }
 
-static bool ggml_mmid_gemm_applies(const struct ggml_tensor * dst) {
-#if defined(GGML_USE_LLAMAFILE) && (defined(__AVX2__) || defined(__AVX512F__) || defined(__AVX__))
+// 0: not for this node, else the mode
+static int ggml_mmid_gemm_applies(const struct ggml_tensor * dst) {
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * ids  = dst->src[2];
-    const int64_t min_tokens = ggml_mmid_gemm_min_tokens();
-    return min_tokens >= 0 && ids->ne[1] >= min_tokens &&
-        src0->type == GGML_TYPE_Q8_0 && type_traits_cpu[src0->type].vec_dot_type == GGML_TYPE_Q8_0 &&
-        src1->type != GGML_TYPE_Q8_0 && dst->type == GGML_TYPE_F32 &&
-        src0->nb[1] % sizeof(block_q8_0) == 0 && src0->ne[3] == 1 && src1->ne[3] == 1;
+    const int mode = ggml_mmid_gemm_mode();
+    if (mode == 0 || ids->ne[1] < ggml_mmid_gemm_min_tokens() ||
+        src0->type != GGML_TYPE_Q8_0 || type_traits_cpu[src0->type].vec_dot_type != GGML_TYPE_Q8_0 ||
+        src1->type == GGML_TYPE_Q8_0 || dst->type != GGML_TYPE_F32 ||
+        src0->nb[1] % sizeof(block_q8_0) != 0 || src0->ne[3] != 1 || src1->ne[3] != 1) {
+        return 0;
+    }
+#if defined(__AVX2__) && defined(__F16C__)
+    if (mode == 1 && src0->ne[1] % 8 == 0) {
+        return 1;
+    }
+#endif
+#if defined(GGML_USE_LLAMAFILE) && (defined(__AVX2__) || defined(__AVX512F__) || defined(__AVX__))
+    return 2;
 #else
-    GGML_UNUSED(dst);
-    return false;
+    return 0;
 #endif
 }
 
-// the grouped src1 rows and outputs of ggml_mmid_gemm_applies()
-static size_t ggml_mmid_gemm_wsize(const struct ggml_tensor * dst) {
+// the grouped src1 rows (Q8_0 rows, or int8 values and float scales: 36 bytes per block either way), the grouped
+// outputs and the per-thread scratch of the AVX2 kernel
+static size_t ggml_mmid_gemm_wsize(const struct ggml_tensor * dst, int n_tasks) {
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * ids  = dst->src[2];
     const int64_t n_pairs = ids->ne[0]*ids->ne[1];
-    return n_pairs*ggml_row_size(GGML_TYPE_Q8_0, src1->ne[0]) + 64 +
-           n_pairs*dst->ne[0]*sizeof(float) + 64;
+    const int     nb      = (int) (src1->ne[0]/QK8_0);
+    size_t size = n_pairs*nb*36 + 64 + n_pairs*dst->ne[0]*sizeof(float) + 64;
+#if defined(__AVX2__) && defined(__F16C__)
+    size += n_tasks*GGML_PAD(ggml_mmid_q8_0_scratch_size(nb), 64) + 64;
+#else
+    GGML_UNUSED(n_tasks);
+#endif
+    return size;
 }
 
 static void ggml_compute_forward_mul_mat_id(
@@ -1784,13 +1809,19 @@ static void ggml_compute_forward_mul_mat_id(
     // reservation is unconditional, the per expert eligibility is decided at dispatch time
     char * tiled_scratch = incr_ptr_aligned(&wdata_cur, ggml_tiled_wdata_size(nth, dst), 64);
 
-    const bool use_gemm = ggml_mmid_gemm_applies(dst);
-    char  * gemm_b = NULL; // [n_pairs] quantized src1 rows, grouped by expert
+    const int use_gemm = ggml_mmid_gemm_applies(dst);
+    char  * gemm_b = NULL; // [n_pairs] quantized src1 rows, grouped by expert (mode 1: int8 values, then the scales)
     float * gemm_c = NULL; // [n_pairs][ne0] outputs, grouped by expert
+    char  * gemm_s = NULL; // [nth] scratch of the AVX2 kernel
     if (use_gemm) {
         const int64_t n_pairs = ids->ne[0]*ids->ne[1];
-        gemm_b = incr_ptr_aligned(&wdata_cur, n_pairs*ggml_row_size(vec_dot_type, ne10), 64);
+        gemm_b = incr_ptr_aligned(&wdata_cur, n_pairs*(ne10/QK8_0)*36, 64);
         gemm_c = (float *) incr_ptr_aligned(&wdata_cur, n_pairs*ne0*sizeof(float), 64);
+#if defined(__AVX2__) && defined(__F16C__)
+        if (use_gemm == 1) {
+            gemm_s = incr_ptr_aligned(&wdata_cur, nth*GGML_PAD(ggml_mmid_q8_0_scratch_size((int) (ne10/QK8_0)), 64), 64);
+        }
+#endif
     }
 
     GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
@@ -1866,11 +1897,13 @@ static void ggml_compute_forward_mul_mat_id(
 
     ggml_barrier(params->threadpool);
 
-#if defined(GGML_USE_LLAMAFILE)
     if (use_gemm) {
         const char * wdata    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
         const int64_t n_pairs = ids->ne[0]*ids->ne[1];
+        const int     nb      = (int) (ne10/QK8_0);
+        int8_t * gemm_q = (int8_t *) gemm_b;                 // mode 1: [n_pairs][nb*32] values
+        float  * gemm_d = (float *) (gemm_b + n_pairs*nb*32); //         [n_pairs][nb] scales
 
         // gather: the pairs of each expert, in the order of matrix_rows, each thread a share
         {
@@ -1882,14 +1915,43 @@ static void ggml_compute_forward_mul_mat_id(
                 for (int64_t j = MAX(p0 - off, 0); j < cne1 && off + j < p1; ++j) {
                     const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, j);
                     const int64_t i11 = rm.i1 % ne11;
-                    memcpy(gemm_b + (off + j)*row_size, wdata + (i11 + rm.i2*ne11)*row_size, row_size);
+                    const char * src_row = wdata + (i11 + rm.i2*ne11)*row_size;
+                    if (use_gemm == 1) {
+                        const block_q8_0 * x = (const block_q8_0 *) src_row;
+                        int8_t * q = gemm_q + (off + j)*nb*QK8_0;
+                        float  * d = gemm_d + (off + j)*nb;
+                        for (int b = 0; b < nb; ++b) {
+                            memcpy(q + b*QK8_0, x[b].qs, QK8_0);
+                            d[b] = GGML_CPU_FP16_TO_FP32(x[b].d);
+                        }
+                    } else {
+                        memcpy(gemm_b + (off + j)*row_size, src_row, row_size);
+                    }
                 }
                 off += cne1;
             }
         }
         ggml_barrier(params->threadpool);
 
-        // one GEMM per expert, its tiles split over the threads
+        // one GEMM per expert, its rows split over the threads
+#if defined(__AVX2__) && defined(__F16C__)
+        if (use_gemm == 1) {
+            void * scratch = gemm_s + ith*GGML_PAD(ggml_mmid_q8_0_scratch_size(nb), 64);
+            const int64_t ng = ne01/8;
+            const int64_t r0 = ng*ith/nth*8;
+            const int64_t r1 = ng*(ith + 1)/nth*8;
+            int64_t off = 0;
+            for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+                const int64_t cne1 = matrix_row_counts[cur_a];
+                if (cne1 > 0 && r1 > r0) {
+                    ggml_mmid_q8_0_gemm((const char *) src0->data + cur_a*nb02, nb01, nb, r0, r1,
+                                        gemm_q + off*nb*QK8_0, gemm_d + off*nb, (int) cne1, gemm_c + off*ne0, ne0, scratch);
+                }
+                off += cne1;
+            }
+        } else
+#endif
+#if defined(GGML_USE_LLAMAFILE)
         {
             int64_t off = 0;
             for (int cur_a = 0; cur_a < n_as; ++cur_a) {
@@ -1914,6 +1976,9 @@ static void ggml_compute_forward_mul_mat_id(
                 off += cne1;
             }
         }
+#else
+        GGML_ABORT("no GEMM for MUL_MAT_ID");
+#endif
         ggml_barrier(params->threadpool);
 
         // scatter the outputs to dst
@@ -1934,7 +1999,6 @@ static void ggml_compute_forward_mul_mat_id(
         ggml_compute_forward_mul_mat_id_scale(params, dst);
         return;
     }
-#endif
 
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
@@ -3185,7 +3249,7 @@ struct ggml_cplan ggml_graph_plan(
                         cur += ggml_tiled_wdata_size(n_tasks, node);
                         // grouped rows of the GEMM path
                         if (ggml_mmid_gemm_applies(node)) {
-                            cur += ggml_mmid_gemm_wsize(node);
+                            cur += ggml_mmid_gemm_wsize(node, n_tasks);
                         }
                     } break;
                 case GGML_OP_OUT_PROD:
