@@ -1064,6 +1064,8 @@ struct llama_moe_cache::impl {
     std::vector<int64_t> hot_last; // [n_layer*n_expert] layer clock of hot_cnt
     size_t  hot_swapped = 0;
     size_t  hot_refills = 0;
+    size_t  hot_refill_bytes = 0;
+    ggml_backend_buffer_ptr hot_pin; // pinned double buffer of the refills, see upload_pinned
     size_t  hot_lookups_all = 0;   // one per cached layer
     int64_t hot_refill_us   = 0;
     int64_t hot_swap_us     = 0;
@@ -1872,6 +1874,7 @@ struct llama_moe_cache::impl {
     // hot mode: the most used experts by decayed count go into the slots, after a prefill overwrote the reserve
     void refill(ggml_backend_t backend) {
         const int64_t t0 = ggml_time_us();
+        std::vector<hot_piece> pieces;
         for (group & g : groups) {
             if (g.n_slots == 0 || !g.active || g.ok) {
                 continue;
@@ -1897,13 +1900,99 @@ struct llama_moe_cache::impl {
             keys.resize(n);
             std::sort(keys.begin(), keys.end(), [](const auto & a, const auto & b) { return a.second < b.second; });
             for (size_t i = 0; i < n; ++i) {
-                const int32_t key = keys[i].second;
-                g.lru.assign((int32_t) i, key);
-                upload_slot(backend, g.lru.key_layer(key), g.lru.key_expert(key), (int32_t) i);
+                g.lru.assign((int32_t) i, keys[i].second);
+            }
+            // bank by bank, so that consecutive slots make one upload
+            for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                for (size_t i = 0; i < n; ++i) {
+                    const int32_t key = keys[i].second;
+                    const ggml_tensor * w = layers[g.lru.key_layer(key)].experts[ip];
+                    const size_t size = w->nb[2];
+                    pieces.push_back({ g.banks[ip], i*size, (const uint8_t *) w->data + g.lru.key_expert(key)*size, size });
+                }
             }
         }
+        upload_pinned(backend, pieces);
         hot_refills++;
         hot_refill_us += ggml_time_us() - t0;
+    }
+
+    struct hot_piece {
+        ggml_tensor   * bank;
+        size_t          offs; // in bank
+        const uint8_t * src;  // host memory
+        size_t          size;
+    };
+
+    // hot mode: uploads of small pieces from pageable memory run at ~7.5 GiB/s, from pinned memory at the PCIe rate:
+    // a few threads gather the pieces into one half of a pinned buffer while the other half uploads
+    // (LLAMA_HOT_PIN=0: from the source)
+    void upload_pinned(ggml_backend_t backend, const std::vector<hot_piece> & pieces) {
+        static const bool enabled = [] { const char * env = getenv("LLAMA_HOT_PIN"); return env == nullptr || atoi(env) != 0; }();
+        const size_t half      = 32u << 20;
+        const int    n_threads = 4;
+        if (enabled && !hot_pin) {
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+            if (buft != nullptr) {
+                hot_pin.reset(ggml_backend_buft_alloc_buffer(buft, 2*half));
+            }
+        }
+        for (const hot_piece & p : pieces) {
+            hot_refill_bytes += p.size;
+        }
+        if (!hot_pin) {
+            for (const hot_piece & p : pieces) {
+                ggml_backend_tensor_set_async(backend, p.bank, p.src, p.offs, p.size);
+            }
+            return;
+        }
+        uint8_t * pin = (uint8_t *) ggml_backend_buffer_get_base(hot_pin.get());
+        std::vector<size_t> offs;
+        int h = 0;
+        for (size_t i = 0; i < pieces.size(); ) {
+            if (pieces[i].size > half) {
+                ggml_backend_tensor_set_async(backend, pieces[i].bank, pieces[i].src, pieces[i].offs, pieces[i].size);
+                i++;
+                continue;
+            }
+            size_t j = i;
+            size_t used = 0;
+            offs.clear();
+            while (j < pieces.size() && used + pieces[j].size <= half) {
+                offs.push_back(used);
+                used += pieces[j].size;
+                j++;
+            }
+            // half h last uploaded two rounds ago, the synchronize of the last round waited for it
+            uint8_t * dst = pin + h*half;
+            std::vector<std::thread> workers;
+            for (int it = 0; it < n_threads; ++it) {
+                workers.emplace_back([&, it]() {
+                    for (size_t k = i + it; k < j; k += n_threads) {
+                        memcpy(dst + offs[k - i], pieces[k].src, pieces[k].size);
+                    }
+                });
+            }
+            for (auto & w : workers) {
+                w.join();
+            }
+            // the other half is uploaded
+            ggml_backend_synchronize(backend);
+            for (size_t k = i; k < j; ) {
+                // the next pieces of the same bank that follow in it go in the same upload
+                size_t m = k + 1;
+                size_t size = pieces[k].size;
+                while (m < j && pieces[m].bank == pieces[k].bank && pieces[m].offs == pieces[k].offs + size) {
+                    size += pieces[m].size;
+                    m++;
+                }
+                ggml_backend_tensor_set_async(backend, pieces[k].bank, dst + offs[k - i], pieces[k].offs, size);
+                k = m;
+            }
+            h ^= 1;
+            i = j;
+        }
+        ggml_backend_synchronize(backend);
     }
 
     // hot mode: fill empty slots with the most used uncached experts, and swap a few cached experts for hotter ones
@@ -2223,7 +2312,8 @@ struct llama_moe_cache::impl {
         };
         log("ubatch <= 8", stats_small);
         if (reserve != nullptr) {
-            LLAMA_LOG_INFO("llama_moe_cache: hot mode: %zu refills, %zu experts swapped in, lent memory overwritten %zu times\n", hot_refills, hot_swapped, hot_lend_drops);
+            LLAMA_LOG_INFO("llama_moe_cache: hot mode: %zu refills (%.1f GiB, %.0f ms), %zu experts swapped in, lent memory overwritten %zu times\n",
+                hot_refills, hot_refill_bytes/1073741824.0, hot_refill_us/1000.0, hot_swapped, hot_lend_drops);
         }
         log("ubatch  > 8", stats_large);
         if (stats_copy.hits > 0) {
