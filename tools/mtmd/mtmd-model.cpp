@@ -1570,7 +1570,9 @@ struct mtmd_model_loader {
                 loaded_tensor_names.insert(name);
                 cur = data_tensor;
                 // add to weight memory counter
-                model.mem_weights[ggml_backend_buft_get_device(buft)] += ggml_nbytes(cur);
+                // pinned host memory belongs to the GPU's backend but is not VRAM
+                model.mem_weights[ggml_backend_buft_is_host(buft) ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) :
+                                  ggml_backend_buft_get_device(buft)] += ggml_nbytes(cur);
             }
             return cur;
         };

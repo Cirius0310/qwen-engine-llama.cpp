@@ -1793,6 +1793,11 @@ extern "C" {
 
     LLAMA_API void llama_engine_stats_get(const struct llama_model * model, struct llama_engine_stats * stats);
 
+    // give up to size bytes of VRAM to the hot-expert cache of ctx (memory the fit kept free for something that no longer
+    // needs it, e.g. projector weights moved to host memory); false if ctx has no hot cache or the memory is too little
+    // size 0: only whether ctx has a hot cache that can take more memory
+    LLAMA_API bool llama_hot_cache_extend(struct llama_context * ctx, size_t size);
+
     //
     // training
     //

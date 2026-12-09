@@ -969,11 +969,15 @@ struct llama_moe_cache::impl {
 
         // hot mode
         bool ok = false; // the slots hold what the slot maps say
-        // a group in memory lent by a compute buffer, see hot_lend: its banks and views are in ctx, over alias
-        bool lent   = false;
-        bool active = true; // false while the lent memory is gone: its layers get no lookups
+        // where the banks are: the layer-major reserve, memory lent by a compute buffer (hot_lend), or a buffer of the
+        // group (hot_extend); the banks and views of the last two are in ctx, on buf
+        enum { IN_RESERVE, LENT, OWN } where = IN_RESERVE;
+        bool active = true; // false while the lent memory is gone: the group has no layers
+        // [n_layer][expert tensor] the view of the banks for each hot layer, so that layers can move between groups
+        std::vector<std::vector<ggml_tensor *>> views;
         ggml_context_ptr ctx;
-        ggml_backend_buffer_t alias  = nullptr; // over parent with weights usage, so that the scheduler keeps the bank ops on the device
+        ggml_backend_buffer_t buf    = nullptr; // with weights usage, so that the scheduler keeps the bank ops on the device;
+                                                // for LENT an alias of parent
         ggml_backend_buffer_t parent = nullptr;
         void * parent_base = nullptr; // a new buffer can reuse the address of a freed one: its memory tells them apart
         size_t parent_size = 0;
@@ -1327,6 +1331,10 @@ struct llama_moe_cache::impl {
                         ggml_format_name(bound[k], "moe_cache.%s", scale->name);
                     }
                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached, bound };
+                    if (reserve != nullptr) {
+                        g.views.resize(layers.size());
+                        g.views[il].push_back(cached);
+                    }
                 }
                 l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
@@ -1559,8 +1567,8 @@ struct llama_moe_cache::impl {
     ~impl() {
         log_stats();
         for (group & g : groups) {
-            if (g.alias != nullptr) {
-                ggml_backend_buffer_free(g.alias);
+            if (g.buf != nullptr) {
+                ggml_backend_buffer_free(g.buf);
             }
         }
         if (trace != nullptr) {
@@ -1961,39 +1969,80 @@ struct llama_moe_cache::impl {
         return res;
     }
 
-    // hot mode: (re)create the banks of the lent group ig at offset in buf and point the views of its layers at them
-    void place_lent(size_t ig, ggml_backend_buffer_t buf, size_t offset) {
+    // hot mode: the most slots of the hot group in size bytes
+    int32_t slots_in(size_t size, size_t alignment) const {
+        const auto it = std::find_if(groups.begin(), groups.end(), [](const group & g) { return g.where == group::IN_RESERVE && g.n_slots > 0; });
+        if (it == groups.end()) {
+            return 0;
+        }
+        int32_t n = 0;
+        while (group_bytes(*it, n + 1, alignment) <= size) {
+            n++;
+        }
+        return n;
+    }
+
+    // hot mode: the hot layers, in the order of the model
+    std::vector<int32_t> hot_layers() const {
+        std::vector<int32_t> res;
+        for (int32_t il = 0; il < (int32_t) layers.size(); ++il) {
+            if (layers[il].ig >= 0 && layers[il].slot_map != nullptr && groups[layers[il].ig].n_slots > 0) {
+                res.push_back(il);
+            }
+        }
+        return res;
+    }
+
+    // hot mode: a new group like the one in the reserve, with n_slots slots and no layers yet
+    size_t add_group(int32_t n_slots, int where) {
+        const auto ia = std::find_if(groups.begin(), groups.end(), [](const group & g) { return g.where == group::IN_RESERVE && g.n_slots > 0; }) - groups.begin();
+        group & g = groups.emplace_back();
+        const group & a = groups[ia];
+        g.id         = a.id;
+        g.ref        = a.ref;
+        g.scale_rows = a.scale_rows;
+        g.n_slots    = n_slots;
+        g.where      = where == group::LENT ? group::LENT : group::OWN;
+        g.lru.init((int32_t) layers.size(), a.lru.n_expert, n_slots);
+        return groups.size() - 1;
+    }
+
+    // hot mode: (re)create the banks of group ig at offset in buf and the views of every hot layer over them
+    void place(size_t ig, ggml_backend_buffer_t buf, size_t offset) {
         group & g = groups[ig];
-        if (g.alias != nullptr) {
-            ggml_backend_buffer_free(g.alias);
+        const std::vector<int32_t> hot = hot_layers();
+        if (g.buf != nullptr && g.where == group::LENT) {
+            ggml_backend_buffer_free(g.buf);
+            g.buf = nullptr;
         }
         ggml_init_params params = {
-            /*.mem_size   =*/ g.ref.size()*(1 + g.layers.size())*ggml_tensor_overhead(),
+            /*.mem_size   =*/ g.ref.size()*(1 + layers.size())*ggml_tensor_overhead(),
             /*.mem_buffer =*/ nullptr,
             /*.no_alloc   =*/ true,
         };
         g.ctx.reset(ggml_init(params));
         GGML_ASSERT(g.ctx);
-        g.alias = ggml_backend_buffer_init_alias(buf);
-        ggml_backend_buffer_set_usage(g.alias, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        ggml_tallocr talloc = ggml_tallocr_new(g.alias);
+        g.buf = g.where == group::LENT ? ggml_backend_buffer_init_alias(buf) : buf;
+        ggml_backend_buffer_set_usage(g.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_tallocr talloc = ggml_tallocr_new(g.buf);
         talloc.offset = offset;
         g.banks.clear();
         g.scale_banks.assign(g.ref.size(), {});
         for (const ggml_tensor * t : g.ref) {
             ggml_tensor * bank = ggml_new_tensor_3d(g.ctx.get(), t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
-            ggml_format_name(bank, "moe_cache.lent.%s", t->name);
+            ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
             GGML_ASSERT(ggml_tallocr_alloc(&talloc, bank) == GGML_STATUS_SUCCESS);
             g.banks.push_back(bank);
         }
-        for (int32_t il : g.layers) {
+        g.views.assign(layers.size(), {});
+        for (int32_t il : hot) {
             const layer & l = layers[il];
             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                 ggml_tensor * bank   = g.banks[ip];
                 ggml_tensor * cached = ggml_view_3d(g.ctx.get(), bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
                 ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
                 ggml_backend_view_init(cached);
-                bindings.at(l.experts[ip]).cached = cached;
+                g.views[il].push_back(cached);
             }
         }
         g.parent      = buf;
@@ -2001,97 +2050,136 @@ struct llama_moe_cache::impl {
         g.parent_size = ggml_backend_buffer_get_size(buf);
         g.offset      = offset;
         g.active      = true;
-        g.ok     = false;
+        g.ok          = false;
+    }
+
+    // hot mode: split the hot layers between the active groups in proportion to their slots, so that every layer has
+    // about the same capacity (fixed per-layer banks lose almost nothing to one shared pool); every group is emptied
+    void repartition() {
+        const std::vector<int32_t> hot = hot_layers();
+        std::vector<size_t> gs;
+        int64_t total = 0;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            if (g.n_slots == 0) {
+                continue;
+            }
+            std::fill(g.lru.slot_map.begin(), g.lru.slot_map.end(), nullptr);
+            g.layers.clear();
+            g.lru.reset_slots();
+            g.ok = false;
+            if (g.active) {
+                gs.push_back(ig);
+                total += g.n_slots;
+            }
+        }
+        int64_t cum   = 0;
+        size_t  begin = 0;
+        for (size_t k = 0; k < gs.size(); ++k) {
+            group & g = groups[gs[k]];
+            cum += g.n_slots;
+            const size_t end = k + 1 == gs.size() ? hot.size() : (size_t) std::llround((double) hot.size()*cum/total);
+            g.layers.assign(hot.begin() + begin, hot.begin() + end);
+            for (int32_t il : g.layers) {
+                layer & l = layers[il];
+                l.ig = (int32_t) gs[k];
+                int32_t * slots = (int32_t *) l.slot_map->data;
+                std::fill(slots, slots + l.slot_map->ne[1], g.lru.empty);
+                g.lru.slot_map[il] = slots;
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    bindings.at(l.experts[ip]).cached = g.views[il][ip];
+                }
+            }
+            begin = end;
+        }
+        std::string msg;
+        for (size_t ig : gs) {
+            const group & g = groups[ig];
+            static const char * names[] = { "reserve", "compute buffer", "own buffer" };
+            msg += format("%s%s: %d slots for %zu layers (%d-%d)", msg.empty() ? "" : ", ", names[g.where], g.n_slots, g.layers.size(),
+                g.layers.empty() ? -1 : g.layers.front(), g.layers.empty() ? -1 : g.layers.back());
+        }
+        LLAMA_LOG_INFO("llama_moe_cache: hot groups: %s\n", msg.c_str());
+    }
+
+    // hot mode: groups with scales are not supported outside the reserve
+    bool can_add_group() const {
+        const auto it = std::find_if(groups.begin(), groups.end(), [](const group & g) { return g.where == group::IN_RESERVE && g.n_slots > 0; });
+        return reserve != nullptr && it != groups.end() && it->n_scalar == 0 &&
+            std::none_of(it->scale_rows.begin(), it->scale_rows.end(), [](const auto & r) { return r[0] > 0 || r[1] > 0; });
+    }
+
+    // hot mode: the smallest group worth adding: a 16-token ubatch must fit
+    int32_t min_slots() const {
+        return 16*n_expert_used;
     }
 
     // hot mode: put a group of the layers in the memory of buf from offset to its end, see llama_moe_cache::hot_lend
     void lend(ggml_backend_buffer_t buf, size_t offset) {
-        if (reserve == nullptr) {
+        if (!can_add_group()) {
             return;
         }
+        const auto it = std::find_if(groups.begin(), groups.end(), [](const group & g) { return g.where == group::LENT; });
         if (buf == nullptr) {
             // nothing to lend: the group must not read the memory of a freed compute buffer
-            for (group & g : groups) {
-                if (g.lent) {
-                    g.lru.reset_slots();
-                    g.ok     = false;
-                    g.active = false;
-                }
+            if (it != groups.end() && it->active) {
+                it->active = false;
+                repartition();
             }
             return;
         }
         const size_t alignment = ggml_backend_buffer_get_alignment(buf);
         offset = GGML_PAD(offset, alignment);
         const size_t size = offset < ggml_backend_buffer_get_size(buf) ? ggml_backend_buffer_get_size(buf) - offset : 0;
-        const auto it = std::find_if(groups.begin(), groups.end(), [](const group & g) { return g.lent; });
         if (it != groups.end()) {
             // a new compute buffer: the same group, in its memory
-            const size_t ib = it - groups.begin();
-            group & b = groups[ib];
-            b.lru.reset_slots();
-            b.ok = false;
+            group & b = *it;
             if (group_bytes(b, b.n_slots, alignment) > size) {
+                LLAMA_LOG_WARN("%s: the compute buffer has %.1f MiB to lend, %.1f MiB are needed: the lent group is off\n", __func__,
+                    size/1048576.0, group_bytes(b, b.n_slots, alignment)/1048576.0);
                 b.active = false;
-                LLAMA_LOG_WARN("%s: the compute buffer has %.1f MiB to lend, %.1f MiB are needed: %zu layers are not cached\n", __func__,
-                    size/1048576.0, group_bytes(b, b.n_slots, alignment)/1048576.0, b.layers.size());
-                return;
+            } else {
+                place(it - groups.begin(), buf, offset);
             }
-            place_lent(ib, buf, offset);
+            repartition();
             return;
         }
-
-        // the first time: move the last layers of the hot group to a group in the lent memory, by the slots of each
-        const auto ia_it = std::find_if(groups.begin(), groups.end(), [](const group & g) { return g.n_slots > 0; });
-        if (ia_it == groups.end()) {
-            return;
-        }
-        const size_t ia = ia_it - groups.begin();
-        const group & a = groups[ia];
-        if (a.n_scalar > 0 || std::any_of(a.scale_rows.begin(), a.scale_rows.end(), [](const auto & r) { return r[0] > 0 || r[1] > 0; })) {
-            LLAMA_LOG_WARN("%s: experts with scales are not supported in lent memory\n", __func__);
-            return;
-        }
-        int32_t n = 0;
-        while (group_bytes(a, n + 1, alignment) <= size) {
-            n++;
-        }
-        const size_t n_layers = a.layers.size();
-        size_t n_b = (size_t) std::lround((double) n_layers*n/(n + a.n_slots));
-        n_b = std::min(n_b, n_layers - 1);
-        if (n_b == 0 || n < 4*n_expert_used) {
+        const int32_t n = slots_in(size, alignment);
+        if (n < min_slots()) {
             LLAMA_LOG_INFO("%s: %.1f MiB of the compute buffer is too little to lend\n", __func__, size/1048576.0);
             return;
         }
-        std::vector<int32_t> moved(a.layers.end() - n_b, a.layers.end());
-        {
-            group & ga = groups[ia];
-            ga.layers.resize(n_layers - n_b);
-            for (int32_t il : moved) {
-                ga.lru.slot_map[il] = nullptr; // reset_slots of the group must not touch them
-            }
-            ga.lru.reset_slots();
-            ga.ok = false;
+        const size_t ib = add_group(n, group::LENT);
+        place(ib, buf, offset);
+        repartition();
+        LLAMA_LOG_INFO("%s: %.1f MiB of the compute buffer from %.1f MiB lent to the hot experts: %d slots\n", __func__,
+            group_bytes(groups[ib], n, alignment)/1048576.0, offset/1048576.0, n);
+    }
+
+    // hot mode: a group of the hot experts in a new buffer of at most size bytes, see llama_moe_cache::hot_extend
+    bool extend(size_t size) {
+        if (!can_add_group()) {
+            return false;
         }
-        group & b = groups.emplace_back();
-        const size_t ib = groups.size() - 1;
-        const group & ga = groups[ia];
-        b.id         = ga.id;
-        b.ref        = ga.ref;
-        b.scale_rows = ga.scale_rows;
-        b.layers     = moved;
-        b.n_slots    = n;
-        b.lent       = true;
-        b.lru.init((int32_t) layers.size(), ga.lru.n_expert, n);
-        for (int32_t il : moved) {
-            int32_t * slots = (int32_t *) layers[il].slot_map->data;
-            std::fill(slots, slots + layers[il].slot_map->ne[1], b.lru.empty);
-            b.lru.slot_map[il] = slots;
-            layers[il].ig = (int32_t) ib;
+        const auto ia = std::find_if(groups.begin(), groups.end(), [](const group & g) { return g.where == group::IN_RESERVE && g.n_slots > 0; });
+        ggml_backend_buffer_type_t buft = devices[ia->id].buft;
+        const size_t alignment = ggml_backend_buft_get_alignment(buft);
+        const int32_t n = slots_in(size, alignment);
+        if (n < min_slots()) {
+            LLAMA_LOG_INFO("%s: %.1f MiB is too little for the hot experts\n", __func__, size/1048576.0);
+            return false;
         }
-        place_lent(ib, buf, offset);
-        LLAMA_LOG_INFO("%s: %.1f MiB of the compute buffer from %.1f MiB lent to the hot experts: %d slots for layers %d-%d, "
-            "the layer-major buffer keeps %d slots for %zu layers\n", __func__, group_bytes(b, n, alignment)/1048576.0, offset/1048576.0,
-            n, moved.front(), moved.back(), ga.n_slots, ga.layers.size());
+        const size_t bytes = group_bytes(*ia, n, alignment);
+        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, bytes);
+        if (buf == nullptr) {
+            LLAMA_LOG_WARN("%s: failed to allocate %.1f MiB for the hot experts\n", __func__, bytes/1048576.0);
+            return false;
+        }
+        const size_t ic = add_group(n, group::OWN);
+        place(ic, buf, 0);
+        repartition();
+        LLAMA_LOG_INFO("%s: %.1f MiB of %s for %d more hot slots\n", __func__, bytes/1048576.0, ggml_backend_buft_name(buft), n);
+        return true;
     }
 
     // hot mode: before a graph planned in buf runs, see llama_moe_cache::hot_guard
@@ -2099,16 +2187,17 @@ struct llama_moe_cache::impl {
         lookups = lookups && !hot_held;
         bool ok = true;
         for (group & g : groups) {
-            if (!g.lent || !g.active) {
+            if (g.where != group::LENT || !g.active) {
                 continue;
             }
             const bool moved = buf != g.parent || buf == nullptr || ggml_backend_buffer_get_base(buf) != g.parent_base ||
                 ggml_backend_buffer_get_size(buf) != g.parent_size;
             if (moved || (lookups && peak > g.offset)) {
-                // the buffer was reallocated, or a graph that reads the group would overwrite it
+                // the buffer was reallocated, or a graph that reads the group would overwrite it: its layers lose the
+                // cache until the next reserve (moving them to other groups would empty those too)
                 g.lru.reset_slots();
                 g.ok     = false;
-                g.active = false;
+                g.active = false; // get_slot_map gives its layers no lookups, the next repartition moves them
                 LLAMA_LOG_WARN("%s: %s: %zu layers are not cached until the next reserve\n", __func__,
                     moved ? "the compute buffer was reallocated" : "a graph with lookups reaches into the lent memory", g.layers.size());
                 ok = !lookups;
@@ -2159,7 +2248,7 @@ bool llama_moe_cache::hot() const {
 
 void llama_moe_cache::hot_invalidate() {
     // the groups in the reserve, the lent groups are guarded by hot_guard
-    auto filled = [](const auto & g) { return g.n_slots > 0 && !g.lent && g.ok; };
+    auto filled = [](const auto & g) { return g.n_slots > 0 && g.where == std::decay_t<decltype(g)>::IN_RESERVE && g.ok; };
     if (pimpl->reserve == nullptr || std::none_of(pimpl->groups.begin(), pimpl->groups.end(), filled)) {
         return;
     }
@@ -2181,6 +2270,14 @@ void llama_moe_cache::hot_lend(ggml_backend_buffer_t buf, size_t offset) {
 
 bool llama_moe_cache::hot_guard(ggml_backend_buffer_t buf, size_t peak, bool lookups) {
     return pimpl->guard(buf, peak, lookups);
+}
+
+bool llama_moe_cache::hot_extend(size_t size) {
+    return pimpl->extend(size);
+}
+
+bool llama_moe_cache::hot_can_extend() const {
+    return pimpl->can_add_group();
 }
 
 void llama_moe_cache::get_engine_stats(llama_engine_stats & st) const {

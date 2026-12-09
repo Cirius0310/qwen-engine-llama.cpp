@@ -133,6 +133,10 @@ struct mtmd_context_params {
     // If it returns false, model loading is immediately aborted.
     mtmd_progress_callback progress_callback;
     void * progress_callback_user_data;
+
+    // keep the weights in the pinned host memory of the GPU: the scheduler copies each weight to the GPU for the ops
+    // that use it (op offload), so the weights take no VRAM between encodes (default: false)
+    bool weights_host;
 };
 
 MTMD_API const char * mtmd_default_marker(void);

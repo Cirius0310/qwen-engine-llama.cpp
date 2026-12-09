@@ -606,6 +606,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* weights_host      */ false,
     };
     return params;
 }
@@ -945,6 +946,12 @@ struct mtmd_context {
         ggml_backend_buffer_type_t buft = device
             ? ggml_backend_dev_buffer_type(device)
             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+        if (device != nullptr && ctx_params.weights_host) {
+            // the GPU still computes: ops with host weights and enough rows are offloaded, with a copy of the weight
+            if (ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(device)) {
+                buft = buft_host;
+            }
+        }
         models = mtmd_model_load(mmproj_fname, model_params, buft);
 
         // soprano and pocket-tts without voice cloning have no encoder

@@ -986,10 +986,37 @@ void llama_context::hot_lend_compute(llama_memory_context_i * mctx) {
             n_tokens, peak/1048576.0, ggml_backend_buffer_get_size(buf)/1048576.0);
         model.lm_hot->hot_lend(buf, GGML_PAD(peak + margin, 1u << 20));
     }
+    // test only: a hot group in a buffer of its own (as the server does with the VRAM of the projector weights), for
+    // llama-perplexity, once
+    if (const char * env = getenv("LLAMA_HOT_EXTEND_TEST_MIB"); env != nullptr && !hot_extend_tested) {
+        hot_extend_tested = true;
+        model.lm_hot->hot_extend((size_t) atoi(env) << 20);
+    }
     // the reserved graph points at the old views of the lent group
     gf_res_reserve->reset();
     gf_res_prev_active = nullptr;
     ggml_backend_sched_reset(sched.get());
+}
+
+bool llama_context::hot_extend(size_t size) {
+    if (!moe_cache || model.lm_hot != moe_cache.get() || model.no_alloc()) {
+        return false;
+    }
+    if (size == 0) {
+        return model.lm_hot->hot_can_extend();
+    }
+    synchronize();
+    if (!model.lm_hot->hot_extend(size)) {
+        return false;
+    }
+    // the graphs point at the views of the old groups
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_reserve->reset();
+    gf_res_prev_active = nullptr;
+    ggml_backend_sched_reset(sched.get());
+    return true;
 }
 
 bool llama_context::hot_guard(bool lookups) {
@@ -6347,6 +6374,10 @@ int32_t llama_decode(
 //
 // perf
 //
+
+bool llama_hot_cache_extend(llama_context * ctx, size_t size) {
+    return ctx->hot_extend(size);
+}
 
 void llama_engine_stats_get(const llama_model * model, llama_engine_stats * stats) {
     *stats = model->engine_stats;

@@ -62,6 +62,10 @@ public:
     // a graph that overwrites the lent memory empties it, the next lookup refills it
     // returns false if a graph that reads the cache overlaps the lent memory: the group is disabled, rebuild the graph
     bool hot_guard(ggml_backend_buffer_t buf, size_t peak, bool lookups);
+    // hot mode: a group of the hot experts in a new device buffer of at most size bytes (VRAM freed elsewhere, e.g. by
+    // the projector weights in host memory); the layers are split again between the groups, which are emptied
+    bool hot_extend(size_t size);
+    bool hot_can_extend() const;
     // fills the hot_* fields
     void get_engine_stats(llama_engine_stats & st) const;
 

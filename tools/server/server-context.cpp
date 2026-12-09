@@ -1449,6 +1449,30 @@ private:
             mmproj_usage_t_us = ggml_time_us() - t_start;
         }
 
+        // the projector weights in pinned host memory (mtmd_context_params.weights_host), copied to the GPU op by op
+        // when an image is encoded: the fit still keeps the VRAM they would take, and the hot experts get it
+        // (LLAMA_MMPROJ_HOST=0 keeps them on the GPU)
+        size_t mmproj_vram_freed = 0;
+        if (has_mmproj && mparams.use_gpu) {
+            const char * env = getenv("LLAMA_MMPROJ_HOST");
+            if (env == nullptr || atoi(env) != 0) {
+                mtmd_context_params mparams_host = mparams;
+                mparams_host.weights_host = true;
+                const mtmd_memory_usage usage_host = mtmd_get_memory_usage(mmproj_path.c_str(), mparams_host);
+                for (const auto & [dev, size] : mmproj_usage.backend_mem_usage) {
+                    if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        continue;
+                    }
+                    const auto it = usage_host.backend_mem_usage.find(dev);
+                    const size_t size_host = it != usage_host.backend_mem_usage.end() ? it->second : 0;
+                    mmproj_vram_freed += size > size_host ? size - size_host : 0;
+                }
+                if (usage_host.backend_mem_usage.empty()) {
+                    mmproj_vram_freed = 0;
+                }
+            }
+        }
+
         // optionally fit mmproj memory usage
         // on resume params_base already holds the margin from the first load
         if (has_mmproj && params_base.fit_params && !is_resume) {
@@ -1568,12 +1592,25 @@ private:
                 }
             }
 
+            // only if the hot experts can take the VRAM, else the images would be slower for nothing
+            if (mmproj_vram_freed > 0 && llama_hot_cache_extend(ctx_tgt, 0)) {
+                mparams.weights_host = true;
+                SRV_INF("[mtmd] the projector weights stay in host memory: %.2f MiB of VRAM go to the hot experts\n",
+                    mmproj_vram_freed / (1024.0 * 1024.0));
+            } else {
+                mmproj_vram_freed = 0;
+            }
+
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
             if (mctx == nullptr) {
                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
                 return false;
             }
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
+
+            if (mmproj_vram_freed > 0 && !llama_hot_cache_extend(ctx_tgt, mmproj_vram_freed)) {
+                SRV_WRN("%s\n", "the VRAM of the projector weights is not used");
+            }
 
             init_opt.video_params.fps_target = params_base.video_fps;
             init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
