@@ -1465,7 +1465,13 @@ private:
                     }
                     const auto it = usage_host.backend_mem_usage.find(dev);
                     const size_t size_host = it != usage_host.backend_mem_usage.end() ? it->second : 0;
-                    mmproj_vram_freed += size > size_host ? size - size_host : 0;
+                    const size_t freed = size > size_host ? size - size_host : 0;
+                    mmproj_vram_freed += freed;
+                    for (size_t i = 0; i < ggml_backend_dev_count() && i < params_base.fit_params_lendable.size(); i++) {
+                        if (ggml_backend_dev_get(i) == dev) {
+                            params_base.fit_params_lendable[i] = freed;
+                        }
+                    }
                 }
                 if (usage_host.backend_mem_usage.empty()) {
                     mmproj_vram_freed = 0;
@@ -1502,6 +1508,10 @@ private:
         }
 
         // note: the draft / MTP context is fitted together with the target model, see common_fit_extra_model
+
+        // the fit may give part of the projector's margin to the dense weights (fit_params_lendable), the hot experts
+        // get the rest
+        const std::vector<size_t> lendable_in = params_base.fit_params_lendable;
 
         // attach a progress callback
         {
@@ -1593,6 +1603,12 @@ private:
             }
 
             // only if the hot experts can take the VRAM, else the images would be slower for nothing
+            size_t lent_to_fit = 0;
+            for (size_t i = 0; i < lendable_in.size(); i++) {
+                lent_to_fit += lendable_in[i] - params_base.fit_params_lendable[i];
+            }
+            params_base.fit_params_lendable = lendable_in; // the next load (resume) fits again from the full margin
+
             if (mmproj_vram_freed > 0 && llama_hot_cache_extend(ctx_tgt, 0)) {
                 mparams.weights_host = true;
                 SRV_INF("[mtmd] the projector weights stay in host memory: %.2f MiB of VRAM go to the hot experts\n",
@@ -1608,6 +1624,13 @@ private:
             }
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
 
+            if (lent_to_fit > 0) {
+                SRV_INF("[mtmd] %.2f MiB of it went to the dense weights at the fit\n", lent_to_fit / (1024.0 * 1024.0));
+                if (mmproj_vram_freed == 0) {
+                    SRV_WRN("%s\n", "the projector weights are in VRAM, less than the fit margin is free");
+                }
+            }
+            mmproj_vram_freed -= std::min(mmproj_vram_freed, lent_to_fit);
             if (mmproj_vram_freed > 0 && !llama_hot_cache_extend(ctx_tgt, mmproj_vram_freed)) {
                 SRV_WRN("%s\n", "the VRAM of the projector weights is not used");
             }
