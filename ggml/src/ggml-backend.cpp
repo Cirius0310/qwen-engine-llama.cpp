@@ -244,7 +244,8 @@ ggml_backend_buffer_t ggml_backend_buffer_init(
         /* .buft      = */ buft,
         /* .context   = */ context,
         /* .size      = */ size,
-        /* .usage     = */ GGML_BACKEND_BUFFER_USAGE_ANY
+        /* .usage     = */ GGML_BACKEND_BUFFER_USAGE_ANY,
+        /* .alias     = */ false,
     };
 
     return buffer;
@@ -254,12 +255,20 @@ const char * ggml_backend_buffer_name(ggml_backend_buffer_t buffer) {
     return ggml_backend_buft_name(ggml_backend_buffer_get_type(buffer));
 }
 
+ggml_backend_buffer_t ggml_backend_buffer_init_alias(ggml_backend_buffer_t parent) {
+    GGML_ASSERT(parent != NULL);
+    // the same interface, so that backends still recognize their buffers
+    ggml_backend_buffer_t buffer = ggml_backend_buffer_init(parent->buft, parent->iface, parent->context, parent->size);
+    buffer->alias = true;
+    return buffer;
+}
+
 void ggml_backend_buffer_free(ggml_backend_buffer_t buffer) {
     if (buffer == NULL) {
         return;
     }
 
-    if (buffer->iface.free_buffer != NULL) {
+    if (buffer->iface.free_buffer != NULL && !buffer->alias) {
         buffer->iface.free_buffer(buffer);
     }
     delete buffer;
@@ -2670,6 +2679,20 @@ size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
 
     return ggml_gallocr_get_buffer_size(sched->galloc, backend_index);
+}
+
+ggml_backend_buffer_t ggml_backend_sched_get_buffer(ggml_backend_sched_t sched, ggml_backend_t backend) {
+    GGML_ASSERT(sched);
+    int backend_index = ggml_backend_sched_backend_id(sched, backend);
+    GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
+    return ggml_gallocr_get_buffer(sched->galloc, backend_index);
+}
+
+size_t ggml_backend_sched_get_peak(ggml_backend_sched_t sched, ggml_backend_t backend) {
+    GGML_ASSERT(sched);
+    int backend_index = ggml_backend_sched_backend_id(sched, backend);
+    GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
+    return ggml_gallocr_get_peak(sched->galloc, backend_index);
 }
 
 void ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend) {

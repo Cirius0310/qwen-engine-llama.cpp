@@ -55,6 +55,13 @@ public:
     void hot_invalidate();
     // while held, graphs get no lookups: a prefill that stages its experts in the buffer can end with a ubatch of a few tokens
     void hot_hold(bool hold);
+    // hot mode: the memory of the compute buffer buf from offset to its end is free in the graphs that read the cache, put
+    // the last layers there in a second group (later calls, for a new compute buffer, move that group there)
+    void hot_lend(ggml_backend_buffer_t buf, size_t offset);
+    // before a graph planned in the compute buffer buf runs: peak is its end in buf, lookups if it may read the cache
+    // a graph that overwrites the lent memory empties it, the next lookup refills it
+    // returns false if a graph that reads the cache overlaps the lent memory: the group is disabled, rebuild the graph
+    bool hot_guard(ggml_backend_buffer_t buf, size_t peak, bool lookups);
     // fills the hot_* fields
     void get_engine_stats(llama_engine_stats & st) const;
 

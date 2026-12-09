@@ -946,10 +946,57 @@ void llama_context::sched_reserve() {
                 val(n_input_tensors_pp, n_input_tensors_tg).c_str());
     }
 
+    hot_lend_compute(mctx.get());
+
     const int64_t t_end_us = ggml_time_us();
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+}
+
+void llama_context::hot_lend_compute(llama_memory_context_i * mctx) {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_HOT_LEND");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!enabled || !moe_cache || model.lm_hot != moe_cache.get() || lm_gpu == nullptr || model.no_alloc()) {
+        return;
+    }
+    // test only: grow the compute buffer with a larger graph, so that runs at -ub 16 (llama-perplexity) have memory to lend
+    if (const char * env = getenv("LLAMA_HOT_LEND_TEST_GROW")) {
+        if (graph_reserve((uint32_t) atoi(env), cparams.n_seq_max, 1, mctx) == nullptr) {
+            LLAMA_LOG_WARN("%s: failed to reserve the test graph\n", __func__);
+        }
+    }
+    // the largest graph that reads the cache, at the full context
+    const uint32_t n_tokens = std::min<uint32_t>(16, cparams.n_ubatch);
+    ggml_backend_buffer_t buf = nullptr;
+    size_t peak = SIZE_MAX;
+    if (graph_reserve(n_tokens, cparams.n_seq_max, n_tokens, mctx) != nullptr) {
+        buf  = ggml_backend_sched_get_buffer(sched.get(), lm_gpu);
+        peak = ggml_backend_sched_get_peak(sched.get(), lm_gpu);
+    }
+    if (buf == nullptr || peak == SIZE_MAX) {
+        LLAMA_LOG_WARN("%s: the decode graph could not be measured, the compute buffer is not lent\n", __func__);
+        model.lm_hot->hot_lend(nullptr, 0);
+    } else {
+        const char * env = getenv("LLAMA_HOT_LEND_MARGIN_MIB");
+        const size_t margin = (size_t) (env ? atoi(env) : 64) << 20;
+        LLAMA_LOG_INFO("%s: a %u-token graph uses %.1f MiB of the %.1f MiB compute buffer\n", __func__,
+            n_tokens, peak/1048576.0, ggml_backend_buffer_get_size(buf)/1048576.0);
+        model.lm_hot->hot_lend(buf, GGML_PAD(peak + margin, 1u << 20));
+    }
+    // the reserved graph points at the old views of the lent group
+    gf_res_reserve->reset();
+    gf_res_prev_active = nullptr;
+    ggml_backend_sched_reset(sched.get());
+}
+
+bool llama_context::hot_guard(bool lookups) {
+    if (!moe_cache || model.lm_hot != moe_cache.get() || lm_gpu == nullptr) {
+        return true;
+    }
+    return model.lm_hot->hot_guard(ggml_backend_sched_get_buffer(sched.get(), lm_gpu), ggml_backend_sched_get_peak(sched.get(), lm_gpu), lookups);
 }
 
 void llama_context::synchronize() {
@@ -1870,29 +1917,36 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         n_reused++;
     } else {
-        gf_res_prev_active = nullptr;
-        res->reset();
+        // a second build when the graph read hot experts lent by the compute buffer and overlaps them (see hot_guard)
+        for (int attempt = 0; ; ++attempt) {
+            gf_res_prev_active = nullptr;
+            res->reset();
 
-        ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+            ggml_backend_sched_reset(sched.get());
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
-        //const auto t_start_us = ggml_time_us();
+            //const auto t_start_us = ggml_time_us();
 
-        gf = model.build_graph(gparams);
-        n_graph_builds++;
+            gf = model.build_graph(gparams);
+            n_graph_builds++;
 
-        //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+            //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
-        if (!gf) {
-            LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
-            ret = GGML_STATUS_FAILED;
-            return nullptr;
-        }
+            if (!gf) {
+                LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
+                ret = GGML_STATUS_FAILED;
+                return nullptr;
+            }
 
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
-            LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
-            ret = GGML_STATUS_ALLOC_FAILED;
-            return nullptr;
+            if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+                LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+                ret = GGML_STATUS_ALLOC_FAILED;
+                return nullptr;
+            }
+
+            if (hot_guard(ubatch.n_tokens <= 16) || attempt > 0) {
+                break;
+            }
         }
 
         gf_res_prev_active = res;
@@ -2549,6 +2603,7 @@ bool llama_context::decode_layer_major(
             ret = GGML_STATUS_ALLOC_FAILED;
             return false;
         }
+        this->hot_guard(false);
 
         // move the crossing tensors of this slice from the compute buffer to the arena of the ubatch
         for (auto & c : u.cross) {

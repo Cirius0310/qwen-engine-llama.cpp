@@ -1107,6 +1107,35 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
     return true;
 }
 
+ggml_backend_buffer_t ggml_gallocr_get_buffer(ggml_gallocr_t galloc, int buffer_id) {
+    GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+    return galloc->buffers[buffer_id] ? galloc->buffers[buffer_id]->chunks[0] : NULL;
+}
+
+size_t ggml_gallocr_get_peak(ggml_gallocr_t galloc, int buffer_id) {
+    GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+    size_t peak = 0;
+    for (int i = 0; i < galloc->n_nodes; i++) {
+        const struct tensor_alloc * ta = &galloc->node_allocs[i].dst;
+        if (ta->buffer_id == buffer_id) {
+            if (ta->addr.chunk != 0) {
+                return SIZE_MAX;
+            }
+            peak = MAX(peak, ta->addr.offset + ta->size_max);
+        }
+    }
+    for (int i = 0; i < galloc->n_leafs; i++) {
+        const struct tensor_alloc * ta = &galloc->leaf_allocs[i].leaf;
+        if (ta->buffer_id == buffer_id) {
+            if (ta->addr.chunk != 0) {
+                return SIZE_MAX;
+            }
+            peak = MAX(peak, ta->addr.offset + ta->size_max);
+        }
+    }
+    return peak;
+}
+
 size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
 

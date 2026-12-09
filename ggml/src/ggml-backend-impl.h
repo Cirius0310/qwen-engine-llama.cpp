@@ -85,6 +85,7 @@ extern "C" {
         void * context;
         size_t size;
         enum ggml_backend_buffer_usage usage;
+        bool alias; // see ggml_backend_buffer_init_alias: never frees the memory
     };
 
     GGML_API ggml_backend_buffer_t ggml_backend_buffer_init(

@@ -59,6 +59,11 @@ struct llama_context {
     //   - etc.
     void sched_reserve();
 
+    // hot experts in the compute buffer: after a reserve, lend the memory above the decode graphs to the hot cache
+    void hot_lend_compute(llama_memory_context_i * mctx);
+    // after a graph is allocated: empties the lent memory if the graph overwrites it, false if the graph must be rebuilt
+    bool hot_guard(bool lookups);
+
     void synchronize();
 
     const llama_model   & get_model()   const;
