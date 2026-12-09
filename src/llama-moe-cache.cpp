@@ -1030,6 +1030,7 @@ struct llama_moe_cache::impl {
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
 
     std::vector<int32_t> ids;
+    ggml_backend_buffer_ptr ids_pin; // pinned staging of ids: the copy to pageable memory blocks for longer
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
 
@@ -1737,9 +1738,18 @@ struct llama_moe_cache::impl {
         GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
 
+        // this also waits for the backend to finish using dst, see ggml_backend_sched_copy_callback
         ids.resize(ggml_nelements(sel));
-        ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+        if (!ids_pin || ggml_backend_buffer_get_size(ids_pin.get()) < ggml_nbytes(sel)) {
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+            ids_pin.reset(buft != nullptr ? ggml_backend_buft_alloc_buffer(buft, std::max<size_t>(ggml_nbytes(sel), 4096)) : nullptr);
+        }
+        void * ids_dst = ids_pin ? ggml_backend_buffer_get_base(ids_pin.get()) : (void *) ids.data();
+        ggml_backend_tensor_get_async(backend, sel, ids_dst, 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
+        if (ids_dst != (void *) ids.data()) {
+            memcpy(ids.data(), ids_dst, ggml_nbytes(sel));
+        }
 
         if (trace != nullptr) {
             write_trace(il, n_used);

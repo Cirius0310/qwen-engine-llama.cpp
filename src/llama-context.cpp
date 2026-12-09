@@ -4357,6 +4357,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
     auto & st = lctx->copy_experts;
 
+    // the scheduler waits for the backend only when the callback returns false
+    ggml_backend_synchronize(backend);
+
     // the ids must be computed before the split starts, so only the first node of the split is considered
     if (ggml_graph_n_nodes(graph) == 0) {
         return false;

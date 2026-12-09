@@ -343,6 +343,7 @@ extern "C" {
     // if the user returns false the scheduler simply copies the entire weight
     // the callback is called only for input weights in host buffers
     // the callback is called after all non-weight inputs of the split have been copied
+    // it is called before the scheduler waits for the split backend to finish using dst: if it returns true, it must wait itself before it overwrites dst
     // `src` is the tensor in the previous split
     // `dst` is the copy of `src` in the split
     // `graph` is the compute graph of the split
