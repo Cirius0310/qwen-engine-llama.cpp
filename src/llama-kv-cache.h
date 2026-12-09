@@ -5,6 +5,7 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -136,6 +137,37 @@ public:
     bool get_can_shift() const override;
 
     void clear(bool data) override;
+
+    // lending the unused tail of the K/V memory to the hot experts (see llama_context::hot_lend_kv)
+    // the K/V buffers on a device with virtual memory management are made of separate chunks, each tensor starts on one
+    struct lend_chunk {
+        ggml_backend_buffer_t buf;
+        size_t   offset; // in buf
+        uint32_t depth;  // the first cell whose row is in the chunk
+    };
+
+    // the chunks whose rows all are of cell min_cell or later
+    void get_lend_chunks(uint32_t min_cell, std::vector<lend_chunk> & res) const;
+
+    // hook(n) runs before the cache reads or writes the memory of cell n - 1 or an earlier one (n = get_size(): all)
+    void set_lend_hook(std::function<void(uint32_t)> hook) { lend_hook = std::move(hook); }
+    void lend_need(uint32_t n) const {
+        if (lend_hook) {
+            lend_hook(n);
+        }
+    }
+
+    // zero the rows of cells [c0, c1) in every K/V tensor
+    void zero_cells(uint32_t c0, uint32_t c1);
+
+    // one past the last used cell of any stream
+    uint32_t used_cells() const {
+        uint32_t res = 0;
+        for (const auto & cells : v_cells) {
+            res = std::max(res, cells.used_max_p1());
+        }
+        return res;
+    }
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
@@ -328,6 +360,11 @@ private:
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
+
+    // the buffers made of separate chunks (see get_lend_chunks) and their chunk size
+    std::vector<ggml_backend_buffer_t> lend_bufs;
+    size_t lend_chunk_size = 0;
+    std::function<void(uint32_t)> lend_hook;
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method

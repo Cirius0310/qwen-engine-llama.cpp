@@ -8,6 +8,8 @@
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
+#include "llama-kv-cache.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -947,6 +949,7 @@ void llama_context::sched_reserve() {
     }
 
     hot_lend_compute(mctx.get());
+    hot_lend_kv();
 
     const int64_t t_end_us = ggml_time_us();
 
@@ -996,6 +999,101 @@ void llama_context::hot_lend_compute(llama_memory_context_i * mctx) {
     gf_res_reserve->reset();
     gf_res_prev_active = nullptr;
     ggml_backend_sched_reset(sched.get());
+}
+
+std::vector<llama_kv_cache *> llama_context::hot_kv_caches() const {
+    std::vector<llama_kv_cache *> res;
+    if (auto * m = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
+        res.push_back(m->get_mem_attn());
+        if (m->get_mem_idx() != nullptr) {
+            res.push_back(m->get_mem_idx());
+        }
+    } else if (auto * m = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+        res.push_back(m->get_mem_attn());
+    } else if (auto * m = dynamic_cast<llama_kv_cache *>(memory.get())) {
+        res.push_back(m);
+    }
+    return res;
+}
+
+void llama_context::hot_lend_kv() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_HOT_KV");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!enabled || hot_kv_tried || !moe_cache || model.lm_hot != moe_cache.get() || model.no_alloc() || !memory) {
+        return;
+    }
+    hot_kv_tried = true;
+
+    const std::vector<llama_kv_cache *> kvs = hot_kv_caches();
+    if (kvs.empty() || std::any_of(kvs.begin(), kvs.end(), [&](const llama_kv_cache * kv) { return kv->get_size() != kvs[0]->get_size(); })) {
+        return;
+    }
+    // the chunks after the first cells, deepest first: the group shrinks from its end as the context grows
+    std::vector<llama_kv_cache::lend_chunk> chunks;
+    for (const llama_kv_cache * kv : kvs) {
+        kv->get_lend_chunks(4096, chunks);
+    }
+    if (chunks.empty()) {
+        return;
+    }
+    std::stable_sort(chunks.begin(), chunks.end(), [](const auto & a, const auto & b) { return a.depth > b.depth; });
+    std::vector<ggml_backend_buffer_t> bufs;
+    std::vector<size_t> offsets;
+    std::vector<uint32_t> depth;
+    for (const auto & c : chunks) {
+        bufs.push_back(c.buf);
+        offsets.push_back(c.offset);
+        depth.push_back(c.depth);
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(chunks[0].buf));
+    using alias_vmm_t = ggml_backend_buffer_t (*)(const ggml_backend_buffer_t *, const size_t *, size_t);
+    auto alias_vmm = (alias_vmm_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_buffer_alias_vmm");
+    if (alias_vmm == nullptr) {
+        return;
+    }
+    ggml_backend_buffer_t alias = alias_vmm(bufs.data(), offsets.data(), bufs.size());
+    if (alias == nullptr) {
+        LLAMA_LOG_WARN("%s: failed to map the K/V memory for the hot experts\n", __func__);
+        return;
+    }
+    uint32_t need = 0;
+    for (const llama_kv_cache * kv : kvs) {
+        need = std::max(need, kv->used_cells());
+    }
+    ggml_backend_sched_synchronize(sched.get());
+    if (!model.lm_hot->hot_kv_lend(alias, std::move(depth), ggml_backend_buffer_get_size(alias)/bufs.size(), kvs[0]->get_size(), need)) {
+        return;
+    }
+    for (llama_kv_cache * kv : kvs) {
+        kv->set_lend_hook([this](uint32_t n) { hot_kv_need(n); });
+    }
+    // the graphs point at the views of the old groups
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_reserve->reset();
+    gf_res_prev_active = nullptr;
+    ggml_backend_sched_reset(sched.get());
+}
+
+void llama_context::hot_kv_need(uint32_t need) {
+    if (!model.lm_hot->hot_kv_check(need)) {
+        return;
+    }
+    // the device may still read the slots
+    ggml_backend_sched_synchronize(sched.get());
+    uint32_t z0 = 0;
+    uint32_t z1 = 0;
+    model.lm_hot->hot_kv_resize(need, &z0, &z1);
+    if (z0 < z1) {
+        for (llama_kv_cache * kv : hot_kv_caches()) {
+            kv->zero_cells(z0, z1);
+        }
+    }
+    // the next graph is built with the new views
+    gf_res_prev_active = nullptr;
 }
 
 bool llama_context::hot_extend(size_t size) {

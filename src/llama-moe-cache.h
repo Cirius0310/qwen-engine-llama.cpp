@@ -70,6 +70,16 @@ public:
     // the projector weights in host memory); the layers are split again between the groups, which are emptied
     bool hot_extend(size_t size);
     bool hot_can_extend() const;
+    // hot mode: a group of the hot experts in the K/V memory of the cells that are not used yet (see
+    // llama_context::hot_lend_kv); alias maps the chunks that can be lent one after the other, depth[i] is the first cell
+    // whose row is in chunk i (non-increasing); the group uses the chunks whose depth leaves room to grow beyond need
+    // takes alias, also if it returns false
+    bool hot_kv_lend(ggml_backend_buffer_t alias, std::vector<uint32_t> depth, size_t chunk, uint32_t n_cells, uint32_t need);
+    // before the K/V cache reads or writes cells [0, need): true if the group must change first
+    bool hot_kv_check(uint32_t need) const;
+    // with no graph running that reads the group: shrink or grow it for need; the caller zeroes the rows of the cells
+    // [*z0, *z1), which left the group, before the K/V cache reads them
+    void hot_kv_resize(uint32_t need, uint32_t * z0, uint32_t * z1);
     // fills the hot_* fields
     void get_engine_stats(llama_engine_stats & st) const;
 

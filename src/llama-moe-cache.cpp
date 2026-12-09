@@ -110,6 +110,15 @@ struct moe_cache_lru {
         seen.assign(n_expert, 0);
     }
 
+    // a new slot count, every slot and slot map empty; the CRF and the clocks stay
+    void resize(int32_t n) {
+        n_slots = n;
+        empty   = n;
+        prev.resize(n);
+        next.resize(n);
+        reset_slots();
+    }
+
     // empty every slot and every slot map, the CRF and the clocks stay
     void reset_slots() {
         key_of.assign(n_slots, -1);
@@ -971,7 +980,8 @@ struct llama_moe_cache::impl {
         bool ok = false; // the slots hold what the slot maps say
         // where the banks are: the layer-major reserve, memory lent by a compute buffer (hot_lend), or a buffer of the
         // group (hot_extend); the banks and views of the last two are in ctx, on buf
-        enum { IN_RESERVE, LENT, OWN } where = IN_RESERVE;
+        // or the K/V memory of the cells that are not used yet (hot_kv_lend), also in ctx, on an alias of kv_alias
+        enum { IN_RESERVE, LENT, OWN, KV } where = IN_RESERVE;
         bool active = true; // false while the lent memory is gone: the group has no layers
         // per graph of the owning context, from hot_build_begin to the next one
         bool looked_up  = false; // set by build_lookup: the graph reads the slots
@@ -1580,6 +1590,9 @@ struct llama_moe_cache::impl {
                 ggml_backend_buffer_free(g.buf);
             }
         }
+        if (kv_alias != nullptr) {
+            ggml_backend_buffer_free(kv_alias);
+        }
         if (trace != nullptr) {
             fclose(trace);
         }
@@ -1766,6 +1779,11 @@ struct llama_moe_cache::impl {
                 const bool rerank = hot_lookups >= 16 && hot_lookups <= 512 && (hot_lookups & (hot_lookups - 1)) == 0;
                 if (rerank || hot_lookups % hot_period == 0) {
                     swap(backend, rerank ? INT32_MAX : hot_swaps);
+                }
+                // test only: every this many steps, the filled slots must hold their experts and the zero slots zeros
+                static const int verify = [] { const char * e = getenv("LLAMA_HOT_VERIFY"); return e ? atoi(e) : 0; }();
+                if (verify > 0 && hot_lookups % verify == 0) {
+                    hot_verify(backend);
                 }
             }
             if (routing != nullptr) {
@@ -2065,6 +2083,45 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // test only (LLAMA_HOT_VERIFY): compare the slots of every filled group with the host experts
+    void hot_verify(ggml_backend_t backend) {
+        ggml_backend_synchronize(backend);
+        std::vector<uint8_t> dev;
+        size_t n_slots = 0;
+        size_t n_bad   = 0;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            const group & g = groups[ig];
+            if (g.n_slots == 0 || !g.active || !g.ok) {
+                continue;
+            }
+            for (int32_t s = 0; s < g.n_slots + n_zero; ++s) {
+                const int32_t key = s < g.n_slots ? g.lru.key_of[s] : -2;
+                if (key == -1) {
+                    continue;
+                }
+                n_slots++;
+                for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                    const size_t size = g.banks[ip]->nb[2];
+                    dev.resize(size);
+                    ggml_backend_tensor_get(g.banks[ip], dev.data(), s*size, size);
+                    bool ok;
+                    if (key >= 0) {
+                        const ggml_tensor * w = layers[g.lru.key_layer(key)].experts[ip];
+                        ok = memcmp(dev.data(), (const uint8_t *) w->data + g.lru.key_expert(key)*size, size) == 0;
+                    } else {
+                        ok = std::all_of(dev.begin(), dev.end(), [](uint8_t b) { return b == 0; });
+                    }
+                    if (!ok) {
+                        n_bad++;
+                        LLAMA_LOG_ERROR("%s: group %zu (%d) slot %d bank %zu: %s\n", __func__, ig, (int) g.where, s, ip,
+                            key >= 0 ? "differs from the host expert" : "zero slot is not zero");
+                    }
+                }
+            }
+        }
+        LLAMA_LOG_INFO("%s: %zu slots checked, %zu bad\n", __func__, n_slots, n_bad);
+    }
+
     // hot mode: the bytes of the banks of g with n_slots slots
     size_t group_bytes(const group & g, int32_t n_slots, size_t alignment) const {
         size_t res = 0;
@@ -2107,7 +2164,7 @@ struct llama_moe_cache::impl {
         g.ref        = a.ref;
         g.scale_rows = a.scale_rows;
         g.n_slots    = n_slots;
-        g.where      = where == group::LENT ? group::LENT : group::OWN;
+        g.where      = where == group::LENT ? group::LENT : where == group::KV ? group::KV : group::OWN;
         g.lru.init((int32_t) layers.size(), a.lru.n_expert, n_slots);
         return groups.size() - 1;
     }
@@ -2116,7 +2173,7 @@ struct llama_moe_cache::impl {
     void place(size_t ig, ggml_backend_buffer_t buf, size_t offset) {
         group & g = groups[ig];
         const std::vector<int32_t> hot = hot_layers();
-        if (g.buf != nullptr && g.where == group::LENT) {
+        if (g.buf != nullptr && (g.where == group::LENT || g.where == group::KV)) {
             ggml_backend_buffer_free(g.buf);
             g.buf = nullptr;
         }
@@ -2127,7 +2184,7 @@ struct llama_moe_cache::impl {
         };
         g.ctx.reset(ggml_init(params));
         GGML_ASSERT(g.ctx);
-        g.buf = g.where == group::LENT ? ggml_backend_buffer_init_alias(buf) : buf;
+        g.buf = g.where == group::LENT || g.where == group::KV ? ggml_backend_buffer_init_alias(buf) : buf;
         ggml_backend_buffer_set_usage(g.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         ggml_tallocr talloc = ggml_tallocr_new(g.buf);
         talloc.offset = offset;
@@ -2200,7 +2257,7 @@ struct llama_moe_cache::impl {
         std::string msg;
         for (size_t ig : gs) {
             const group & g = groups[ig];
-            static const char * names[] = { "reserve", "compute buffer", "own buffer" };
+            static const char * names[] = { "reserve", "compute buffer", "own buffer", "K/V tail" };
             msg += format("%s%s: %d slots for %zu layers (%d-%d)", msg.empty() ? "" : ", ", names[g.where], g.n_slots, g.layers.size(),
                 g.layers.empty() ? -1 : g.layers.front(), g.layers.empty() ? -1 : g.layers.back());
         }
@@ -2287,6 +2344,137 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    // hot mode: the group in the K/V memory of the cells that are not used yet, see llama_moe_cache::hot_kv_lend
+    ggml_backend_buffer_t kv_alias = nullptr; // the lent chunks, deepest first, one after the other
+    std::vector<uint32_t> kv_depth;           // [chunk] the first cell whose row is in it, non-increasing
+    size_t   kv_chunk   = 0;
+    uint32_t kv_cells   = 0;  // cells of the K/V cache
+    uint32_t kv_bound   = 0;  // the group uses only chunks of depth kv_bound or more, kv_cells while it is off
+    uint32_t kv_margin  = 16384; // cells of room for the context to grow before the group shrinks
+    size_t   kv_resizes = 0;
+
+    int kv_group() const {
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            if (groups[ig].where == group::KV) {
+                return (int) ig;
+            }
+        }
+        return -1;
+    }
+
+    // the slots of the group in the chunks of depth bound or more
+    int32_t kv_slots(uint32_t bound) const {
+        size_t n = 0;
+        while (n < kv_depth.size() && kv_depth[n] >= bound) {
+            n++;
+        }
+        return n == 0 ? 0 : slots_in(n*kv_chunk, ggml_backend_buffer_get_alignment(kv_alias));
+    }
+
+    uint32_t kv_bound_for(uint32_t need) const {
+        return (uint32_t) std::min<uint64_t>(kv_cells, GGML_PAD((uint64_t) need + kv_margin, 4096));
+    }
+
+    bool kv_lend(ggml_backend_buffer_t alias, std::vector<uint32_t> depth, size_t chunk, uint32_t cells, uint32_t need) {
+        if (!can_add_group() || alias == nullptr || kv_alias != nullptr || depth.empty() || kv_group() >= 0) {
+            if (alias != nullptr && alias != kv_alias) {
+                ggml_backend_buffer_free(alias);
+            }
+            return false;
+        }
+        kv_alias = alias;
+        kv_depth = std::move(depth);
+        kv_chunk = chunk;
+        kv_cells = cells;
+        if (const char * env = getenv("LLAMA_HOT_KV_MARGIN")) {
+            kv_margin = (uint32_t) std::max(256, atoi(env));
+        }
+        const uint32_t bound = kv_bound_for(need);
+        const int32_t  n     = kv_slots(bound);
+        LLAMA_LOG_INFO("%s: %zu chunks of %.1f MiB of the K/V memory can be lent (cells %u-%u), %d slots from cell %u\n", __func__,
+            kv_depth.size(), kv_chunk/1048576.0, kv_depth.back(), cells, n, bound);
+        const size_t ig = add_group(std::max<int32_t>(n, 1), group::KV);
+        if (n < min_slots()) {
+            groups[ig].active = false;
+            kv_bound = kv_cells;
+            return true;
+        }
+        kv_bound = bound;
+        place(ig, kv_alias, 0);
+        repartition();
+        return true;
+    }
+
+    bool kv_check(uint32_t need) const {
+        const int ig = kv_group();
+        if (ig < 0) {
+            return false;
+        }
+        if (need > kv_bound) {
+            return true;
+        }
+        if (need + 3*kv_margin > kv_bound) {
+            return false;
+        }
+        // the context got shorter: grow if the group gains enough
+        const int32_t n = kv_slots(kv_bound_for(need));
+        return n >= min_slots() && n >= (groups[ig].active ? groups[ig].n_slots : 0) + min_slots();
+    }
+
+    // the device does not run graphs that read the group; [*z0, *z1) are the cells whose rows left the group
+    void kv_resize(uint32_t need, uint32_t * z0, uint32_t * z1) {
+        const int ig = kv_group();
+        *z0 = *z1 = 0;
+        if (ig < 0) {
+            return;
+        }
+        group & g = groups[ig];
+        const uint32_t old   = kv_bound;
+        const uint32_t bound = kv_bound_for(need);
+        const int32_t  n     = kv_slots(bound);
+        kv_resizes++;
+        if (n < min_slots()) {
+            // too little: the group is off and lends nothing, all its rows go back to the cache
+            if (old < kv_cells) {
+                *z0 = old;
+                *z1 = kv_cells;
+            }
+            kv_bound = kv_cells;
+            if (g.active) {
+                g.lru.reset_slots();
+                g.ok     = false;
+                g.active = false;
+                repartition();
+            }
+            LLAMA_LOG_DEBUG("%s: the K/V tail group is off (cells used up to %u)\n", __func__, need);
+            return;
+        }
+        if (bound > old) {
+            *z0 = old;
+            *z1 = bound;
+        }
+        kv_bound = bound;
+        const bool was_active = g.active;
+        g.n_slots = n;
+        g.lru.resize(n);
+        place(ig, kv_alias, 0);
+        if (!was_active) {
+            repartition();
+        } else {
+            // the same layers, emptied: only this group is filled again
+            for (int32_t il : g.layers) {
+                layer & l = layers[il];
+                int32_t * slots = (int32_t *) l.slot_map->data;
+                std::fill(slots, slots + l.slot_map->ne[1], g.lru.empty);
+                g.lru.slot_map[il] = slots;
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    bindings.at(l.experts[ip]).cached = g.views[il][ip];
+                }
+            }
+        }
+        LLAMA_LOG_DEBUG("%s: the K/V tail group has %d slots from cell %u (cells used up to %u)\n", __func__, n, bound, need);
+    }
+
     // hot mode: before a graph planned in buf runs, see llama_moe_cache::hot_guard
     bool guard(ggml_backend_buffer_t buf, size_t peak) {
         bool ok = true;
@@ -2348,8 +2536,8 @@ struct llama_moe_cache::impl {
         log("ubatch <= 8", stats_small);
         if (reserve != nullptr) {
             LLAMA_LOG_INFO("llama_moe_cache: hot mode: %zu refills (%.1f GiB, %.0f ms), %zu experts swapped in, lent memory overwritten %zu times, "
-                "%zu graphs built again without lookups into it\n",
-                hot_refills, hot_refill_bytes/1073741824.0, hot_refill_us/1000.0, hot_swapped, hot_lend_drops, hot_lend_skips);
+                "%zu graphs built again without lookups into it, K/V tail group resized %zu times\n",
+                hot_refills, hot_refill_bytes/1073741824.0, hot_refill_us/1000.0, hot_swapped, hot_lend_drops, hot_lend_skips, kv_resizes);
         }
         log("ubatch  > 8", stats_large);
         if (stats_copy.hits > 0) {
@@ -2408,6 +2596,18 @@ bool llama_moe_cache::hot_extend(size_t size) {
 
 bool llama_moe_cache::hot_can_extend() const {
     return pimpl->can_add_group();
+}
+
+bool llama_moe_cache::hot_kv_lend(ggml_backend_buffer_t alias, std::vector<uint32_t> depth, size_t chunk, uint32_t n_cells, uint32_t need) {
+    return pimpl->kv_lend(alias, std::move(depth), chunk, n_cells, need);
+}
+
+bool llama_moe_cache::hot_kv_check(uint32_t need) const {
+    return pimpl->kv_check(need);
+}
+
+void llama_moe_cache::hot_kv_resize(uint32_t need, uint32_t * z0, uint32_t * z1) {
+    pimpl->kv_resize(need, z0, z1);
 }
 
 void llama_moe_cache::get_engine_stats(llama_engine_stats & st) const {

@@ -1034,12 +1034,33 @@ struct ggml_backend_cuda_buffer_context {
     void * dev_ptr = nullptr;
     std::string name;
 
+#if defined(GGML_USE_VMM)
+    // a buffer of physical chunks mapped in a reserved address range, see ggml_backend_cuda_buffer_alloc_vmm
+    size_t vmm_size = 0; // 0: allocated with cudaMalloc
+    std::vector<CUmemGenericAllocationHandle> vmm_handles; // released here unless the buffer is an alias of another
+    bool vmm_owner = false;
+#endif // defined(GGML_USE_VMM)
+
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
         name(GGML_CUDA_NAME + std::to_string(device)) {
     }
 
     ~ggml_backend_cuda_buffer_context() {
+#if defined(GGML_USE_VMM)
+        if (vmm_size > 0) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CU_CHECK(cuMemUnmap((CUdeviceptr) dev_ptr, vmm_size));
+            CU_CHECK(cuMemAddressFree((CUdeviceptr) dev_ptr, vmm_size));
+            if (vmm_owner) {
+                for (CUmemGenericAllocationHandle h : vmm_handles) {
+                    CU_CHECK(cuMemRelease(h));
+                }
+            }
+            return;
+        }
+#endif // defined(GGML_USE_VMM)
         CUDA_CHECK(cudaFree(dev_ptr));
     }
 };
@@ -1367,6 +1388,128 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     }
 
     return &ggml_backend_cuda_buffer_types[device];
+}
+
+#if defined(GGML_USE_VMM)
+// map the chunks of handles at a new address range, readable and writable by the device
+static CUdeviceptr ggml_cuda_vmm_map(int device, const CUmemGenericAllocationHandle * handles, size_t n, size_t chunk) {
+    CUdeviceptr ptr = 0;
+    if (cuMemAddressReserve(&ptr, n*chunk, chunk, 0, 0) != CUDA_SUCCESS) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        CU_CHECK(cuMemMap(ptr + i*chunk, chunk, 0, handles[i], 0));
+    }
+    CUmemAccessDesc access = {};
+    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access.location.id   = ggml_cuda_get_physical_device(device);
+    access.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    CU_CHECK(cuMemSetAccess(ptr, n*chunk, &access, 1));
+    return ptr;
+}
+#endif // defined(GGML_USE_VMM)
+
+// a buffer of buft (a CUDA buffer type) made of separate physical chunks of *chunk bytes (rounded up to the allocation
+// granularity, the size used is returned in *chunk), so that ggml_backend_cuda_buffer_alias_vmm can map some of them
+// a second time elsewhere; NULL if the device has no virtual memory management
+static ggml_backend_buffer_t ggml_backend_cuda_buffer_alloc_vmm(ggml_backend_buffer_type_t buft, size_t size, size_t * chunk) {
+#if defined(GGML_USE_VMM)
+    if (!ggml_backend_buft_is_cuda(buft) || chunk == nullptr) {
+        return nullptr;
+    }
+    const int device = ((ggml_backend_cuda_buffer_type_context *) buft->context)->device;
+    if (!ggml_cuda_info().devices[device].vmm) {
+        return nullptr;
+    }
+    ggml_cuda_set_device(device);
+
+    CUmemAllocationProp prop = {};
+    prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id   = ggml_cuda_get_physical_device(device);
+    size_t gran = 0;
+    CU_CHECK(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+    const size_t c = GGML_PAD(std::max<size_t>(*chunk, gran), gran);
+    const size_t n = std::max<size_t>(1, (size + c - 1)/c);
+
+    std::vector<CUmemGenericAllocationHandle> handles(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (cuMemCreate(&handles[i], c, &prop, 0) != CUDA_SUCCESS) {
+            (void) cudaGetLastError();
+            for (size_t j = 0; j < i; ++j) {
+                CU_CHECK(cuMemRelease(handles[j]));
+            }
+            GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d in chunks of %zu bytes failed\n", __func__, size/1048576.0, device, c);
+            return nullptr;
+        }
+    }
+    const CUdeviceptr ptr = ggml_cuda_vmm_map(device, handles.data(), n, c);
+    if (ptr == 0) {
+        for (CUmemGenericAllocationHandle h : handles) {
+            CU_CHECK(cuMemRelease(h));
+        }
+        return nullptr;
+    }
+
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(device, (void *) ptr);
+    ctx->vmm_size    = n*c;
+    ctx->vmm_handles = std::move(handles);
+    ctx->vmm_owner   = true;
+    *chunk = c;
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, n*c);
+#else
+    GGML_UNUSED(buft);
+    GGML_UNUSED(size);
+    GGML_UNUSED(chunk);
+    return nullptr;
+#endif // defined(GGML_USE_VMM)
+}
+
+// a new buffer over the same memory as the chunks of bufs[i] (from ggml_backend_cuda_buffer_alloc_vmm, on one device, with
+// one chunk size) at offsets[i], one after the other; writes through either buffer are seen by the other (in stream
+// order); the buffers in bufs may be freed first
+static ggml_backend_buffer_t ggml_backend_cuda_buffer_alias_vmm(const ggml_backend_buffer_t * bufs, const size_t * offsets, size_t n) {
+#if defined(GGML_USE_VMM)
+    if (n == 0) {
+        return nullptr;
+    }
+    int    device = -1;
+    size_t c      = 0;
+    std::vector<CUmemGenericAllocationHandle> handles(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (!ggml_backend_buffer_is_cuda(bufs[i])) {
+            return nullptr;
+        }
+        const ggml_backend_cuda_buffer_context * src = (const ggml_backend_cuda_buffer_context *) bufs[i]->context;
+        if (src->vmm_size == 0 || src->vmm_handles.empty()) {
+            return nullptr;
+        }
+        const size_t ci = src->vmm_size/src->vmm_handles.size();
+        if ((device >= 0 && src->device != device) || (c > 0 && ci != c)) {
+            return nullptr;
+        }
+        device = src->device;
+        c      = ci;
+        GGML_ASSERT(offsets[i] % c == 0 && offsets[i]/c < src->vmm_handles.size());
+        handles[i] = src->vmm_handles[offsets[i]/c];
+    }
+    ggml_cuda_set_device(device);
+    const CUdeviceptr ptr = ggml_cuda_vmm_map(device, handles.data(), n, c);
+    if (ptr == 0) {
+        return nullptr;
+    }
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(device, (void *) ptr);
+    ctx->vmm_size    = n*c;
+    ctx->vmm_handles = std::move(handles);
+    ctx->vmm_owner   = false; // a mapping keeps the memory of a released handle until it is unmapped
+    return ggml_backend_buffer_init(bufs[0]->buft, ggml_backend_cuda_buffer_interface, ctx, n*c);
+#else
+    GGML_UNUSED(bufs);
+    GGML_UNUSED(offsets);
+    GGML_UNUSED(n);
+    return nullptr;
+#endif // defined(GGML_USE_VMM)
 }
 
 // Communication context for multi-GPU AllReduce during tensor parallelism.
@@ -4910,6 +5053,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_cuda_buffer_alloc_vmm") == 0) {
+        return (void *)ggml_backend_cuda_buffer_alloc_vmm;
+    }
+    if (strcmp(name, "ggml_backend_cuda_buffer_alias_vmm") == 0) {
+        return (void *)ggml_backend_cuda_buffer_alias_vmm;
     }
     return nullptr;
 }

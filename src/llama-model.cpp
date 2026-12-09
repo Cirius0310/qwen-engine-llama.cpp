@@ -3626,6 +3626,13 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr));
                     } else if (needs_mem_idx) {
+                        // test only: a K/V cache with more cells than the context, so that llama-perplexity at -c 512
+                        // lends its tail to the hot experts
+                        const uint32_t kv_cells = [&] {
+                            const char * env = getenv("LLAMA_HOT_KV_TEST_CELLS");
+                            return env != nullptr && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP ?
+                                std::max<uint32_t>(cparams.n_ctx_seq, (uint32_t) atoi(env)) : cparams.n_ctx_seq;
+                        }();
                         // sparse attention over a per-token indexer cache, in its own memory type
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
@@ -3633,7 +3640,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* attn_type_k       */ params.type_k,
                             /* attn_type_v       */ params.type_v,
                             /* attn_v_trans      */ !cparams.flash_attn,
-                            /* attn_kv_size      */ cparams.n_ctx_seq,
+                            /* attn_kv_size      */ kv_cells,
                             /* attn_n_swa        */ hparams.n_swa,
                             /* attn_swa_type     */ hparams.swa_type,
                             /* recurrent_type_k  */ GGML_TYPE_F32,

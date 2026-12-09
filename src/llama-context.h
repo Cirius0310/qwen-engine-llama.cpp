@@ -66,6 +66,13 @@ struct llama_context {
     // see llama_hot_cache_extend
     bool hot_extend(size_t size);
     bool hot_extend_tested = false; // LLAMA_HOT_EXTEND_TEST_MIB
+    // hot experts in the K/V memory of the cells that are not used yet (LLAMA_HOT_KV=0: off), once
+    void hot_lend_kv();
+    bool hot_kv_tried = false;
+    // the K/V caches whose memory can be lent
+    std::vector<class llama_kv_cache *> hot_kv_caches() const;
+    // before a K/V cache reads or writes cells [0, need): shrinks or grows the lent group
+    void hot_kv_need(uint32_t need);
 
     void synchronize();
 
