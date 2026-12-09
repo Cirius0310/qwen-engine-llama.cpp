@@ -1172,6 +1172,13 @@ struct llm_graph_context {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
+    // a MoE layer whose misses are computed on the CPU while the device computes the cached experts: the device work
+    // that needs only the FFN input (the shared expert), expanded right after the cached experts, and the weights of
+    // the next layer (with the bytes to read) to prefetch into the device cache after it, so that the device does
+    // both while it waits for the CPU (see llama_moe_cache::build_experts); set by the model around build_moe_ffn
+    std::vector<ggml_tensor *> moe_side;
+    std::vector<std::pair<ggml_tensor *, size_t>> moe_prefetch;
+
     const llama_hadamard * hdmd;
 
     ggml_tensor * layer_inp_dev;

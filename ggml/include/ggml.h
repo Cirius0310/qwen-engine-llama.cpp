@@ -435,6 +435,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_PREFETCH,
+
         GGML_OP_COUNT,
     };
 
@@ -2695,6 +2697,14 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,   // wait after this tensor has executed, return value is simply a full view of this tensor
             int32_t               us); // amount of time to wait in microseconds
+
+    // Reads up to n_bytes of the data of a (all of it if 0) so that later ops find it in the device cache (CUDA: L2).
+    // It runs after b. The result is a single I32 that holds nothing: the op changes no data.
+    GGML_API struct ggml_tensor * ggml_prefetch(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            size_t                n_bytes);
 
     // loss function
 

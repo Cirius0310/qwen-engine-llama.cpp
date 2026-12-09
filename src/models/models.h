@@ -3241,6 +3241,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                             int   il);
 
+        void add_prefetch(int il);
+
         ggml_tensor * build_layer_ffn(
                     ggml_tensor * cur,
                             int   il);

@@ -50,6 +50,7 @@
 #include "ggml-cuda/roll.cuh"
 #include "ggml-cuda/scale.cuh"
 #include "ggml-cuda/sleep.cuh"
+#include "ggml-cuda/prefetch.cuh"
 #include "ggml-cuda/softmax.cuh"
 #include "ggml-cuda/ssm-conv.cuh"
 #include "ggml-cuda/ssm-scan.cuh"
@@ -2956,6 +2957,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_SLEEP:
             ggml_cuda_op_sleep(ctx, dst);
             break;
+        case GGML_OP_PREFETCH:
+            ggml_cuda_op_prefetch(ctx, dst);
+            break;
         case GGML_OP_LIGHTNING_INDEXER:
             ggml_cuda_lightning_indexer(ctx, dst);
             break;
@@ -4709,6 +4713,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 #else
             return true;
 #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+        case GGML_OP_PREFETCH:
+            // only data in device memory goes through its L2
+            return op->src[1]->buffer == nullptr || !ggml_backend_buffer_is_host(op->src[1]->buffer);
 
         default:
             return false;

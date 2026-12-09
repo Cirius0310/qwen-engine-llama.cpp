@@ -1350,6 +1350,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     return cur;
 }
 
+// the device weights that layer il reads before its routed experts, in the order it reads them, up to
+// LLAMA_PREFETCH_MIB (default 60, 0 = off) of them: the previous layer prefetches them into the device L2 while
+// the CPU computes its misses (see moe_prefetch)
+void llama_model_qwen4exp::graph::add_prefetch(int il) {
+    static const size_t budget = [] {
+        const char * v = getenv("LLAMA_PREFETCH_MIB");
+        return (size_t) ((v && *v ? atof(v) : 60.0)*1024*1024);
+    }();
+    const auto & l = model.layers[il];
+    size_t left = budget;
+    for (ggml_tensor * w : {
+            l.ple_key, l.ple_value,
+            l.hc_attn_down_inject, l.hc_attn_down, l.hc_attn_inject, l.hc_attn_up,
+            l.wqkv, l.wq, l.wk, l.wv, l.index_q_proj, l.index_k_proj, l.wo,
+            l.wqkv_z, l.wqkv_gate, l.ssm_beta_alpha_cat, l.ssm_beta, l.ssm_alpha, l.ssm_out,
+            l.hc_ffn_down_inject, l.hc_ffn_down, l.hc_ffn_inject, l.hc_ffn_up, l.ffn_gate_inp }) {
+        if (left == 0) {
+            break;
+        }
+        if (w == nullptr || w->buffer == nullptr || ggml_backend_buffer_is_host(w->buffer)) {
+            continue;
+        }
+        const size_t n = std::min(ggml_nbytes(w), left);
+        moe_prefetch.emplace_back(w, n);
+        left -= n;
+    }
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     if (model.layers[il].ffn_gate_inp == nullptr) {
         cur = build_ffn(cur,
@@ -1362,23 +1390,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
-    ggml_tensor * moe_out =
-        build_moe_ffn(cur,
-            model.layers[il].ffn_gate_inp,
-            model.layers[il].ffn_up_exps,
-            model.layers[il].ffn_gate_exps,
-            model.layers[il].ffn_down_exps,
-            nullptr,
-            n_expert, n_expert_used,
-            LLM_FFN_SILU, true,
-            hparams.expert_weights_scale,
-            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, model.layers[il].ffn_gate_up_exps);
-    cb(moe_out, "ffn_moe_out", il);
-
     // shared experts, as in the Qwen3Next reference
+    // built before the routed experts: with a MoE cache whose misses run on the CPU, the device computes them while
+    // it waits for the CPU (moe_side), and reads the next layer's weights into its L2 then (moe_prefetch)
+    ggml_tensor * ffn_shexp = nullptr;
     if (model.layers[il].ffn_up_shexp != nullptr) {
-        ggml_tensor * ffn_shexp =
+        ffn_shexp =
             build_ffn(cur,
                 model.layers[il].ffn_up_shexp, NULL,
                 model.layers[il].ffn_gate_shexp, NULL,
@@ -1397,6 +1414,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
         cb(ffn_shexp, "ffn_shexp_gated", il);
 
+        moe_side.push_back(ffn_shexp);
+    }
+    if (il + 1 < (int) hparams.n_layer()) {
+        add_prefetch(il + 1);
+    }
+
+    ggml_tensor * moe_out =
+        build_moe_ffn(cur,
+            model.layers[il].ffn_gate_inp,
+            model.layers[il].ffn_up_exps,
+            model.layers[il].ffn_gate_exps,
+            model.layers[il].ffn_down_exps,
+            nullptr,
+            n_expert, n_expert_used,
+            LLM_FFN_SILU, true,
+            hparams.expert_weights_scale,
+            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+            nullptr, model.layers[il].ffn_gate_up_exps);
+    cb(moe_out, "ffn_moe_out", il);
+
+    moe_side.clear();
+    moe_prefetch.clear();
+
+    if (ffn_shexp != nullptr) {
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);
     } else {

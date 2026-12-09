@@ -1118,9 +1118,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "PREFETCH",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1235,9 +1237,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "prefetch(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6404,6 +6408,28 @@ struct ggml_tensor * ggml_sleep(
 
     result->op     = GGML_OP_SLEEP;
     result->src[0] = a;
+
+    return result;
+}
+
+// ggml_prefetch
+
+// the op only reads a; its result is a single value that nothing reads (a view of b would keep b allocated until the
+// end of the graph, since the result has no consumers)
+struct ggml_tensor * ggml_prefetch(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        size_t                n_bytes) {
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+    ggml_format_name(result, "%s (prefetch)", a->name);
+
+    const size_t n = n_bytes == 0 || n_bytes > ggml_nbytes(a) ? ggml_nbytes(a) : n_bytes;
+    ggml_set_op_params(result, &n, sizeof(n));
+
+    result->op     = GGML_OP_PREFETCH;
+    result->src[0] = b;
+    result->src[1] = a;
 
     return result;
 }

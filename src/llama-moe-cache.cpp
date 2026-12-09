@@ -2491,6 +2491,15 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
         // the cached experts and the misses computed from the host experts, each reads the others as zero
         // the cached experts come first in the graph, so that they are computed while the misses are
         ggml_build_forward_expand(g.gf, experts);
+        // and the other device work of the layer and the prefetch of the next layer's weights, in the same split
+        for (ggml_tensor * t : g.moe_side) {
+            ggml_build_forward_expand(g.gf, t);
+        }
+        ggml_tensor * dep = experts;
+        for (const auto & [w, n] : g.moe_prefetch) {
+            dep = ggml_prefetch(g.ctx0, w, dep, n);
+            ggml_build_forward_expand(g.gf, dep);
+        }
         experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, lookup.cpu_ids, false, user_data));
         g.cb(experts, "ffn_moe_down_merged", lookup.il);
     }
