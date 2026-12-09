@@ -23,6 +23,7 @@ import argparse
 import glob
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -46,7 +47,7 @@ export GGML_OP_OFFLOAD_MIN_BATCH="${{QWEN_ENGINE_OFFLOAD_MIN_BATCH:-850}}"
 case " $* " in
     *" --list-devices "* | *" --version "* | *" --help "* | *" -h "*) exec "$D/llama-server" "$@" ;;
 esac
-exec "$D/llama-server" "$@" -b 16384
+exec "$D/llama-server" "$@" -b 16384{extra}
 """
 
 
@@ -236,7 +237,7 @@ def cmd_run(args):
         commit = engine_commit(engine)
         wrapper = os.path.join(tmp, "llama-server")
         with open(wrapper, "w") as f:
-            f.write(WRAPPER.format(engine=engine))
+            f.write(WRAPPER.format(engine=engine, extra="".join(" " + shlex.quote(a) for a in shlex.split(args.args))))
         os.chmod(wrapper, 0o755)
         env["LLAMA_CODE_SERVER_BIN"] = wrapper
     for kv in args.env:
@@ -341,6 +342,7 @@ def main():
     sub.add_parser("list")
     r = sub.add_parser("run")
     r.add_argument("sessions", nargs="+")
+    r.add_argument("--args", default="", help="extra server arguments, after Llama Code's (the last value of an option wins)")
     g = r.add_mutually_exclusive_group()
     g.add_argument("--engine", default=ENGINE_CURRENT, help="directory with llama-server and its libraries")
     g.add_argument("--stock", action="store_true", help="Llama Code's own llama.cpp build")
