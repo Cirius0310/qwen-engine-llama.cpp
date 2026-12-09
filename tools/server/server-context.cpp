@@ -268,6 +268,94 @@ struct server_batch {
     }
 };
 
+//
+// request log (LLAMA_REQUEST_LOG=<file>): one JSON line per finished or cancelled task, with where its time went
+//
+
+static double request_log_round(double v) {
+    return std::round(v*10.0)/10.0;
+}
+
+static json request_log_phase(const llama_engine_phase & a, const llama_engine_phase & b) {
+    const double wall   = b.t_wall_ms   - a.t_wall_ms;
+    const double inputs = b.t_inputs_ms - a.t_inputs_ms;
+    const double host   = b.t_host_ms   - a.t_host_ms;
+    const double device = b.t_device_ms - a.t_device_ms;
+    const double alloc  = b.t_alloc_ms  - a.t_alloc_ms;
+    const double sync   = b.t_sync_ms   - a.t_sync_ms;
+    return {
+        {"decodes",   b.n_decode       - a.n_decode},
+        {"tokens",    b.n_tokens       - a.n_tokens},
+        {"splits",    b.n_splits       - a.n_splits},
+        {"graphs",    b.n_graphs       - a.n_graphs},
+        {"builds",    b.n_graph_builds - a.n_graph_builds},
+        {"wall_ms",   request_log_round(wall)},
+        {"inputs_ms", request_log_round(inputs)},
+        {"host_ms",   request_log_round(host)},
+        {"device_ms", request_log_round(device)},
+        {"alloc_ms",  request_log_round(alloc)},
+        {"sync_ms",   request_log_round(sync)},
+        {"other_ms",  request_log_round(wall - inputs - host - device - alloc - sync)},
+    };
+}
+
+static json request_log_engine(const llama_engine_stats & a, const llama_engine_stats & b) {
+    const uint64_t hits   = b.hot_hits   - a.hot_hits;
+    const uint64_t misses = b.hot_misses - a.hot_misses;
+    return {
+        {"gen",          request_log_phase(a.gen,          b.gen)},
+        {"prompt",       request_log_phase(a.prompt,       b.prompt)},
+        {"draft_gen",    request_log_phase(a.draft_gen,    b.draft_gen)},
+        {"draft_prompt", request_log_phase(a.draft_prompt, b.draft_prompt)},
+        {"layer_major", {
+            {"runs",       b.lm_runs   - a.lm_runs},
+            {"tokens",     b.lm_tokens - a.lm_tokens},
+            {"groups",     b.lm_groups - a.lm_groups},
+            {"ms",         request_log_round(b.lm_ms - a.lm_ms)},
+            {"staged_gib", std::round((b.lm_staged_gib - a.lm_staged_gib)*100.0)/100.0},
+            {"wait_ms",    request_log_round(b.lm_wait_ms - a.lm_wait_ms)},
+        }},
+        {"hot", {
+            {"lookups",   b.hot_lookups - a.hot_lookups},
+            {"hits",      hits},
+            {"misses",    misses},
+            {"hit_rate",  hits + misses > 0 ? std::round(1000.0*hits/(hits + misses))/1000.0 : 0.0},
+            {"refills",   b.hot_refills - a.hot_refills},
+            {"refill_ms", request_log_round(b.hot_refill_ms - a.hot_refill_ms)},
+            {"swapped",   b.hot_swapped - a.hot_swapped},
+            {"swap_ms",   request_log_round(b.hot_swap_ms - a.hot_swap_ms)},
+        }},
+    };
+}
+
+static std::string request_log_time(std::chrono::system_clock::time_point t) {
+    const std::time_t tt = std::chrono::system_clock::to_time_t(t);
+    std::tm tm = {};
+    localtime_r(&tt, &tm);
+    char buf[64];
+    const size_t n = std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S", &tm);
+    const int ms = (int) (std::chrono::duration_cast<std::chrono::milliseconds>(t.time_since_epoch()).count() % 1000);
+    char zone[8];
+    std::strftime(zone, sizeof(zone), "%z", &tm);
+    return std::string(buf, n) + string_format(".%03d", ms) + zone;
+}
+
+static void request_log_write(const json & rec) {
+    static FILE * file = [] {
+        const char * path = getenv("LLAMA_REQUEST_LOG");
+        FILE * f = path && *path ? fopen(path, "a") : nullptr;
+        if (path && *path && !f) {
+            LOG_WRN("cannot open the request log %s\n", path);
+        }
+        return f;
+    }();
+    if (file) {
+        const std::string line = rec.dump() + "\n";
+        fwrite(line.data(), 1, line.size(), file);
+        fflush(file);
+    }
+}
+
 struct server_slot {
     int id;
 
@@ -434,6 +522,9 @@ struct server_slot {
     std::unique_ptr<server_realtime_slot> rt;
 
     server_slot_stats stats;
+
+    // the engine stats when the task started, see LLAMA_REQUEST_LOG
+    llama_engine_stats engine_start = {};
 
     // accepted tokens per draft position
     // not in server_slot_stats to avoid copying to every task result
@@ -697,6 +788,8 @@ struct server_slot {
 
             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
 
+            write_request_log();
+
             t_last_used = ggml_time_us();
 
             state = SLOT_STATE_IDLE;
@@ -753,6 +846,47 @@ struct server_slot {
         }
 
         return stop_pos;
+    }
+
+    void write_request_log() const {
+        if (!task || !ctx_tgt) {
+            return;
+        }
+        llama_engine_stats now;
+        llama_engine_stats_get(llama_get_model(ctx_tgt), &now);
+
+        const auto t_end = std::chrono::system_clock::now();
+        const auto t_start = t_end - std::chrono::microseconds(stats.t_start > 0 ? ggml_time_us() - stats.t_start : 0);
+
+        const char * stop_name = stop == STOP_TYPE_EOS ? "eos" : stop == STOP_TYPE_WORD ? "word" : stop == STOP_TYPE_LIMIT ? "limit" : "none";
+        const uint64_t steps = stats.n_gen > stats.n_draft_accepted ? stats.n_gen - stats.n_draft_accepted : stats.n_gen;
+        const double   t_gen = stats.t_gen_ms();
+
+        request_log_write({
+            {"start",   request_log_time(t_start)},
+            {"end",     request_log_time(t_end)},
+            {"task",    task->id},
+            {"n_ctx",   n_ctx},
+            {"n_past",  prompt.n_tokens()},
+            {"stop",    stop_name},
+            {"truncated", truncated},
+            {"prompt", {
+                {"tokens",    task->n_tokens()},
+                {"cached",    stats.n_prompt_cached},
+                {"processed", stats.n_prompt_processed},
+                {"media",     task->tokens.n_media()},
+                {"ms",        request_log_round(stats.t_prompt_ms())},
+            }},
+            {"gen", {
+                {"tokens",       stats.n_gen},
+                {"ms",           request_log_round(t_gen)},
+                {"draft",        stats.n_draft_tokens},
+                {"accepted",     stats.n_draft_accepted},
+                {"target_steps", steps},
+                {"ms_per_step",  steps > 0 ? request_log_round(t_gen/steps) : 0.0},
+            }},
+            {"engine", request_log_engine(engine_start, now)},
+        });
     }
 
     void print_timings_tg() {
@@ -2147,6 +2281,8 @@ private:
 
         // reset server kill-switch counter
         n_empty_consecutive = 0;
+
+        llama_engine_stats_get(llama_get_model(slot.ctx_tgt), &slot.engine_start);
 
         SLT_INF(slot, "processing task, is_child = %d\n", slot.task->is_child());
         return true;

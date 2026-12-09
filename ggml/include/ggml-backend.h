@@ -366,6 +366,17 @@ extern "C" {
 
     // Get the number of splits of the last graph
     GGML_API int                  ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched);
+
+    // time spent computing graphs since the scheduler was created
+    struct ggml_backend_sched_timing {
+        int64_t inputs_us;          // getting the inputs of the splits ready: waiting for other backends, copies, the copy callback
+        int64_t compute_host_us;    // computing the splits of CPU backends (synchronous)
+        int64_t compute_device_us;  // queueing the splits of the other backends (asynchronous)
+        int64_t alloc_us;           // splitting and allocating graphs
+        int64_t n_splits;
+        int64_t n_graphs;
+    };
+    GGML_API void                 ggml_backend_sched_get_timing(ggml_backend_sched_t sched, struct ggml_backend_sched_timing * timing);
     GGML_API int                  ggml_backend_sched_get_n_copies(ggml_backend_sched_t sched);
 
     GGML_API ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched_t sched, ggml_backend_t backend);

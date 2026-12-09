@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml-backend.h"
+#include "llama.h"
 
 #include <map>
 #include <memory>
@@ -54,6 +55,8 @@ public:
     void hot_invalidate();
     // while held, graphs get no lookups: a prefill that stages its experts in the buffer can end with a ubatch of a few tokens
     void hot_hold(bool hold);
+    // fills the hot_* fields
+    void get_engine_stats(llama_engine_stats & st) const;
 
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;

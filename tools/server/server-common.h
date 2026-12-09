@@ -169,6 +169,9 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
 struct server_tokens {
     bool has_mtmd = false;
 
+    // number of media chunks (images, audio)
+    size_t n_media() const { return map_idx_to_media.size(); }
+
     static constexpr size_t hash_block_size = 64;
 
     using prefix_hash = std::array<uint8_t, 32>; // SHA-256

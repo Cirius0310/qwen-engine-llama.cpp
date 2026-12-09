@@ -1270,6 +1270,10 @@ struct ggml_backend_sched {
 
     // backends that take host inputs with set_tensor_async, see ggml_backend_dev_caps
     bool fast_async_host_input[GGML_SCHED_MAX_BACKENDS];
+
+    // see ggml_backend_sched_get_timing
+    bool is_host_backend[GGML_SCHED_MAX_BACKENDS];
+    struct ggml_backend_sched_timing timing;
     struct ggml_tensor * prefetched[GGML_SCHED_MAX_SPLIT_INPUTS];
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
@@ -2302,6 +2306,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     int prev_backend_id = -1;
 
+    int64_t t_split = ggml_time_us();
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
@@ -2339,6 +2345,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_sched_copy_input(sched, split, input);
             }
         }
+
+        const int64_t t_inputs = ggml_time_us();
+        sched->timing.inputs_us += t_inputs - t_split;
 
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
@@ -2384,8 +2393,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
 
+        t_split = ggml_time_us();
+        (sched->is_host_backend[split_backend_id] ? sched->timing.compute_host_us : sched->timing.compute_device_us) += t_split - t_inputs;
+        sched->timing.n_splits++;
+
         prev_backend_id = split_backend_id;
     }
+    sched->timing.n_graphs++;
 
     return GGML_STATUS_SUCCESS;
 }
@@ -2451,6 +2465,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
         struct ggml_backend_dev_props props;
         ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
         sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
+        sched->is_host_backend[b] = ggml_backend_dev_type(ggml_backend_get_device(backends[b])) == GGML_BACKEND_DEVICE_TYPE_CPU;
 
         if (sched->n_copies > 1) {
             for (int c = 0; c < sched->n_copies; c++) {
@@ -2574,9 +2589,11 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
     }
 
     if (!sched->is_alloc) {
+        const int64_t t0 = ggml_time_us();
         if (!ggml_backend_sched_alloc_graph(sched, graph)) {
             return GGML_STATUS_ALLOC_FAILED;
         }
+        sched->timing.alloc_us += ggml_time_us() - t0;
     }
 
     return ggml_backend_sched_compute_splits(sched);
@@ -2616,6 +2633,11 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
 int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     return sched->n_splits;
+}
+
+void ggml_backend_sched_get_timing(ggml_backend_sched_t sched, struct ggml_backend_sched_timing * timing) {
+    GGML_ASSERT(sched && timing);
+    *timing = sched->timing;
 }
 
 int ggml_backend_sched_get_n_copies(ggml_backend_sched_t sched) {

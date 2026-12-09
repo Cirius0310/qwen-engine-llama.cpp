@@ -957,7 +957,14 @@ void llama_context::synchronize() {
         return;
     }
 
+    const int64_t t_sync_us = ggml_time_us();
     ggml_backend_sched_synchronize(sched.get());
+    if (engine_last) {
+        const double t_ms = (ggml_time_us() - t_sync_us)/1000.0;
+        engine_last->t_sync_ms += t_ms;
+        engine_last->t_wall_ms += t_ms;
+        engine_last = nullptr;
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1872,6 +1879,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         gf = model.build_graph(gparams);
+        n_graph_builds++;
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -2669,6 +2677,7 @@ bool llama_context::decode_layer_major(
         u.res->reset();
 
         ggml_backend_sched_reset(sched.get());
+        n_graph_builds++;
         if (model.build_graph(graph_params(u.res.get(), u.ubatch, mctx, gtype)) == nullptr) {
             LLAMA_LOG_ERROR("%s: failed to build graph\n", __func__);
             unstage();
@@ -2713,6 +2722,16 @@ bool llama_context::decode_layer_major(
     if (!finish_group()) {
         unstage();
         return false;
+    }
+
+    {
+        auto & es = model.engine_stats;
+        es.lm_runs       += 1;
+        es.lm_tokens     += n_tokens;
+        es.lm_groups     += n_groups;
+        es.lm_ms         += (ggml_time_us() - t_start_us)/1000.0;
+        es.lm_staged_gib += n_bytes_staged/1024.0/1024.0/1024.0;
+        es.lm_wait_ms    += t_wait_us/1000.0;
     }
 
     if (stats) {
@@ -3005,6 +3024,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
     }
+
+    const engine_mark em = engine_begin((uint32_t) batch_inp.tokens.size());
+    struct engine_scope {
+        llama_context & ctx;
+        const engine_mark & m;
+        ~engine_scope() { ctx.engine_end(m); }
+    } es { *this, em };
 
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
@@ -6198,6 +6224,37 @@ size_t llama_state_seq_load_file(llama_context * ctx, const char * filepath, lla
 
 // compat: llama_batch -> llama_batch_ext -> encode/decode
 
+llama_context::engine_mark llama_context::engine_begin(uint32_t n_tokens) {
+    auto & es = model.engine_stats;
+    const bool draft = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+    const bool small = n_tokens <= 16;
+    engine_mark m;
+    m.ph       = draft ? (small ? &es.draft_gen : &es.draft_prompt) : (small ? &es.gen : &es.prompt);
+    m.t_us     = ggml_time_us();
+    m.n_builds = n_graph_builds;
+    ggml_backend_sched_get_timing(sched.get(), &m.tm);
+    m.ph->n_tokens += n_tokens;
+    // a synchronize inside this decode is part of it
+    engine_last = nullptr;
+    return m;
+}
+
+void llama_context::engine_end(const engine_mark & m) {
+    ggml_backend_sched_timing tm;
+    ggml_backend_sched_get_timing(sched.get(), &tm);
+    llama_engine_phase & ph = *m.ph;
+    ph.n_decode       += 1;
+    ph.n_splits       += tm.n_splits - m.tm.n_splits;
+    ph.n_graphs       += tm.n_graphs - m.tm.n_graphs;
+    ph.n_graph_builds += n_graph_builds - m.n_builds;
+    ph.t_wall_ms      += (ggml_time_us() - m.t_us)/1000.0;
+    ph.t_inputs_ms    += (tm.inputs_us         - m.tm.inputs_us)/1000.0;
+    ph.t_host_ms      += (tm.compute_host_us   - m.tm.compute_host_us)/1000.0;
+    ph.t_device_ms    += (tm.compute_device_us - m.tm.compute_device_us)/1000.0;
+    ph.t_alloc_ms     += (tm.alloc_us          - m.tm.alloc_us)/1000.0;
+    engine_last = m.ph;
+}
+
 int llama_context::encode(const llama_batch & batch_inp) {
     llama_batch_compat compat(this, batch_inp, model.hparams.n_embd_inp_enc());
     return encode(*compat.batch_ext);
@@ -6235,6 +6292,13 @@ int32_t llama_decode(
 //
 // perf
 //
+
+void llama_engine_stats_get(const llama_model * model, llama_engine_stats * stats) {
+    *stats = model->engine_stats;
+    if (model->lm_hot) {
+        model->lm_hot->get_engine_stats(*stats);
+    }
+}
 
 llama_perf_context_data llama_perf_context(const llama_context * ctx) {
     llama_perf_context_data data = {};

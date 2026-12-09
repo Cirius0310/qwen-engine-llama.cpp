@@ -580,4 +580,16 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // engine stats (see llama_engine_stats): each decode adds its times to the phase of its context and batch size
+    struct engine_mark {
+        llama_engine_phase *      ph;
+        int64_t                   t_us;
+        ggml_backend_sched_timing tm;
+        int64_t                   n_builds;
+    };
+    engine_mark engine_begin(uint32_t n_tokens);
+    void        engine_end(const engine_mark & m);
+    llama_engine_phase * engine_last    = nullptr; // the phase of the last decode, its synchronize is added to it
+    int64_t              n_graph_builds = 0;
 };

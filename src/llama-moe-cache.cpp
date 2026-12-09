@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -1047,6 +1048,15 @@ struct llama_moe_cache::impl {
     std::vector<int64_t> hot_last; // [n_layer*n_expert] layer clock of hot_cnt
     size_t  hot_swapped = 0;
     size_t  hot_refills = 0;
+    size_t  hot_lookups_all = 0;   // one per cached layer
+    int64_t hot_refill_us   = 0;
+    int64_t hot_swap_us     = 0;
+
+    // hot mode: the expert routing of one generation step in routing_every, see LLAMA_ROUTING_LOG
+    FILE *  routing       = nullptr;
+    int64_t routing_every = 4;
+    int64_t routing_steps = 0;
+    bool    routing_on    = false; // the current step is written
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
             ggml_backend_buffer_t reserve) :
@@ -1059,6 +1069,13 @@ struct llama_moe_cache::impl {
             hot_swaps  = (int32_t) env("LLAMA_HOT_SWAPS",     hot_swaps);
             hot_fill   = (int32_t) env("LLAMA_HOT_FILL",      hot_fill);
             hot_margin = (float)   env("LLAMA_HOT_MARGIN",    hot_margin);
+            if (const char * path = getenv("LLAMA_ROUTING_LOG"); path != nullptr && *path) {
+                routing = fopen(path, "ab");
+                if (routing == nullptr) {
+                    LLAMA_LOG_WARN("%s: cannot open the routing log %s: %s\n", __func__, path, strerror(errno));
+                }
+                routing_every = std::max<int64_t>(1, (int64_t) env("LLAMA_ROUTING_EVERY", (double) routing_every));
+            }
         }
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
@@ -1532,7 +1549,34 @@ struct llama_moe_cache::impl {
         if (trace != nullptr) {
             fclose(trace);
         }
+        if (routing != nullptr) {
+            fclose(routing);
+        }
     }
+
+    // routing log format, little endian int16 records: layer, n_tokens, n_used, then n_tokens*n_used expert ids
+    // (the format of GGML_CPU_EXPERT_LOG); each written step starts with layer -1, 1, 4 and the wall clock in
+    // microseconds since the epoch as an int64 in the place of the 4 ids
+    void write_routing_step() {
+        const int64_t t_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        const int16_t rec[3] = { -1, 1, 4 };
+        fwrite(rec, sizeof(int16_t), 3, routing);
+        fwrite(&t_us, sizeof(t_us), 1, routing);
+        if (++routing_steps % 64 == 0) {
+            fflush(routing);
+        }
+    }
+
+    void write_routing(int32_t il, int64_t n_tokens, int32_t n_used) {
+        const int16_t rec[3] = { (int16_t) il, (int16_t) n_tokens, (int16_t) n_used };
+        fwrite(rec, sizeof(int16_t), 3, routing);
+        routing_buf.resize(ids.size());
+        for (size_t i = 0; i < ids.size(); ++i) {
+            routing_buf[i] = (int16_t) ids[i];
+        }
+        fwrite(routing_buf.data(), sizeof(int16_t), routing_buf.size(), routing);
+    }
+    std::vector<int16_t> routing_buf;
 
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
     // cpu_part: the graph computes the misses in the CPU map of the layer (see get_cpu_map)
@@ -1673,11 +1717,23 @@ struct llama_moe_cache::impl {
                 refill(backend);
             }
             count(il, n_tokens);
+            hot_lookups_all++;
             if (il == hot_first) {
                 ++hot_lookups;
                 const bool rerank = hot_lookups >= 16 && hot_lookups <= 512 && (hot_lookups & (hot_lookups - 1)) == 0;
                 if (rerank || hot_lookups % hot_period == 0) {
                     swap(backend, rerank ? INT32_MAX : hot_swaps);
+                }
+            }
+            if (routing != nullptr) {
+                if (il == hot_first) {
+                    routing_on = (hot_lookups - 1) % routing_every == 0;
+                    if (routing_on) {
+                        write_routing_step();
+                    }
+                }
+                if (routing_on) {
+                    write_routing(il, n_tokens, n_used);
                 }
             }
         }
@@ -1790,6 +1846,7 @@ struct llama_moe_cache::impl {
 
     // hot mode: the most used experts by decayed count go into the slots, after a prefill overwrote the reserve
     void refill(ggml_backend_t backend) {
+        const int64_t t0 = ggml_time_us();
         for (group & g : groups) {
             if (g.n_slots == 0) {
                 continue;
@@ -1821,10 +1878,17 @@ struct llama_moe_cache::impl {
         }
         hot_ok = true;
         hot_refills++;
+        hot_refill_us += ggml_time_us() - t0;
     }
 
     // hot mode: fill empty slots with the most used uncached experts, and swap a few cached experts for hotter ones
     void swap(ggml_backend_t backend, int32_t max_swaps) {
+        const int64_t t0 = ggml_time_us();
+        swap_groups(backend, max_swaps);
+        hot_swap_us += ggml_time_us() - t0;
+    }
+
+    void swap_groups(ggml_backend_t backend, int32_t max_swaps) {
         for (group & g : groups) {
             if (g.n_slots == 0) {
                 continue;
@@ -1919,6 +1983,17 @@ void llama_moe_cache::hot_invalidate() {
         }
     }
     pimpl->hot_ok = false;
+}
+
+void llama_moe_cache::get_engine_stats(llama_engine_stats & st) const {
+    const auto & p = *pimpl;
+    st.hot_lookups   = p.hot_lookups_all;
+    st.hot_hits      = p.stats_small.hits   + p.stats_large.hits;
+    st.hot_misses    = p.stats_small.misses + p.stats_large.misses;
+    st.hot_refills   = p.hot_refills;
+    st.hot_swapped   = p.hot_swapped;
+    st.hot_refill_ms = p.hot_refill_us/1000.0;
+    st.hot_swap_ms   = p.hot_swap_us/1000.0;
 }
 
 void llama_moe_cache::hot_hold(bool hold) {

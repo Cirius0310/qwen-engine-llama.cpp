@@ -1053,6 +1053,8 @@ struct llama_model {
     mutable std::vector<lm_resident_tensor> lm_resident;
     // or, in hot mode, the most used single experts: the MoE cache of the target context (see llama_moe_cache::hot)
     mutable class llama_moe_cache *         lm_hot = nullptr;
+    // where the time of its contexts goes, see llama_engine_stats_get
+    mutable llama_engine_stats              engine_stats = {};
     mutable bool                            lm_resident_on      = false;
     mutable ggml_backend_t                  lm_resident_backend = nullptr; // the stream that uploaded and reads them
 

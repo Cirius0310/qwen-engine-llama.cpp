@@ -1751,6 +1751,48 @@ extern "C" {
     LLAMA_API void                           llama_perf_sampler_print(const struct llama_sampler * chain);
     LLAMA_API void                           llama_perf_sampler_reset(      struct llama_sampler * chain);
 
+    // Qwen engine: where the time of the contexts of a model goes, cumulative since the model was loaded
+    // a request takes the difference of two calls to llama_engine_stats_get (see LLAMA_REQUEST_LOG in the server)
+    struct llama_engine_phase {
+        uint64_t n_decode;        // llama_decode calls
+        uint64_t n_tokens;        // tokens in them
+        uint64_t n_splits;        // scheduler splits computed
+        uint64_t n_graphs;        // graphs computed (a layer-major prefill computes one per layer slice)
+        uint64_t n_graph_builds;  // graphs built, the others were reused
+        double   t_wall_ms;       // inside llama_decode, plus the llama_synchronize after it
+        double   t_inputs_ms;     // the scheduler getting split inputs ready: waiting for the GPU, copies, uploads, the MoE cache
+        double   t_host_ms;       // the scheduler computing CPU splits (the host experts)
+        double   t_device_ms;     // the scheduler queueing GPU splits
+        double   t_alloc_ms;      // the scheduler splitting and allocating graphs
+        double   t_sync_ms;       // llama_synchronize: waiting for the GPU to finish
+    };
+
+    struct llama_engine_stats {
+        struct llama_engine_phase gen;          // target context, batches of up to 16 tokens: generation and draft verification
+        struct llama_engine_phase prompt;       // target context, larger batches
+        struct llama_engine_phase draft_gen;    // MTP draft context, batches of up to 16 tokens
+        struct llama_engine_phase draft_prompt; // MTP draft context, larger batches
+
+        // layer-major prefills
+        uint64_t lm_runs;
+        uint64_t lm_tokens;
+        uint64_t lm_groups;
+        double   lm_ms;
+        double   lm_staged_gib;   // host experts uploaded
+        double   lm_wait_ms;      // waited for the uploads
+
+        // hot-expert cache (lookups of the batches of up to 16 tokens, one per cached layer)
+        uint64_t hot_lookups;
+        uint64_t hot_hits;        // experts read from VRAM
+        uint64_t hot_misses;      // experts computed on the CPU
+        uint64_t hot_refills;
+        uint64_t hot_swapped;     // experts swapped in
+        double   hot_refill_ms;
+        double   hot_swap_ms;
+    };
+
+    LLAMA_API void llama_engine_stats_get(const struct llama_model * model, struct llama_engine_stats * stats);
+
     //
     // training
     //
