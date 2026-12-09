@@ -973,6 +973,11 @@ struct llama_moe_cache::impl {
         // group (hot_extend); the banks and views of the last two are in ctx, on buf
         enum { IN_RESERVE, LENT, OWN } where = IN_RESERVE;
         bool active = true; // false while the lent memory is gone: the group has no layers
+        // per graph of the owning context, from hot_build_begin to the next one
+        bool looked_up  = false; // set by build_lookup: the graph reads the slots
+        bool overlapped = false; // set by guard: the graph's tensors overlap the banks, so no refill may write them
+        bool skip       = false; // the graph gets no lookups into the group (rebuilt after a conflict)
+        bool skip_next  = false;
         // [n_layer][expert tensor] the view of the banks for each hot layer, so that layers can move between groups
         std::vector<std::vector<ggml_tensor *>> views;
         ggml_context_ptr ctx;
@@ -1050,6 +1055,7 @@ struct llama_moe_cache::impl {
     // hot mode, see llama_moe_cache::hot
     ggml_backend_buffer_t reserve = nullptr;
     size_t  hot_lend_drops = 0;    // the lent memory was overwritten by a larger graph
+    size_t  hot_lend_skips = 0;    // a graph that looked up the lent group overlapped it and was built again without
     bool    hot_held    = false;  // the buffer is lent to a prefill, see hot_hold
     std::vector<uint8_t> hot_seen; // count(): the experts already counted in a lookup
     float   hot_half    = 2000.0f; // half-life of the counts in tokens of the layer
@@ -1612,7 +1618,7 @@ struct llama_moe_cache::impl {
             return nullptr;
         }
         const layer & l = layers[il];
-        if (hot_held || !groups[l.ig].active) {
+        if (hot_held || !groups[l.ig].active || groups[l.ig].skip) {
             return nullptr;
         }
 
@@ -1876,7 +1882,7 @@ struct llama_moe_cache::impl {
         const int64_t t0 = ggml_time_us();
         std::vector<hot_piece> pieces;
         for (group & g : groups) {
-            if (g.n_slots == 0 || !g.active || g.ok) {
+            if (g.n_slots == 0 || !g.active || g.ok || g.overlapped) {
                 continue;
             }
             g.ok = true;
@@ -2272,8 +2278,7 @@ struct llama_moe_cache::impl {
     }
 
     // hot mode: before a graph planned in buf runs, see llama_moe_cache::hot_guard
-    bool guard(ggml_backend_buffer_t buf, size_t peak, bool lookups) {
-        lookups = lookups && !hot_held;
+    bool guard(ggml_backend_buffer_t buf, size_t peak) {
         bool ok = true;
         for (group & g : groups) {
             if (g.where != group::LENT || !g.active) {
@@ -2281,24 +2286,44 @@ struct llama_moe_cache::impl {
             }
             const bool moved = buf != g.parent || buf == nullptr || ggml_backend_buffer_get_base(buf) != g.parent_base ||
                 ggml_backend_buffer_get_size(buf) != g.parent_size;
-            if (moved || (lookups && peak > g.offset)) {
-                // the buffer was reallocated, or a graph that reads the group would overwrite it: its layers lose the
-                // cache until the next reserve (moving them to other groups would empty those too)
+            if (moved) {
+                // the buffer was reallocated: its layers lose the cache until the next reserve (moving them to other
+                // groups would empty those too)
                 g.lru.reset_slots();
                 g.ok     = false;
                 g.active = false; // get_slot_map gives its layers no lookups, the next repartition moves them
-                LLAMA_LOG_WARN("%s: %s: %zu layers are not cached until the next reserve\n", __func__,
-                    moved ? "the compute buffer was reallocated" : "a graph with lookups reaches into the lent memory", g.layers.size());
-                ok = !lookups;
+                LLAMA_LOG_WARN("%s: the compute buffer was reallocated: %zu layers are not cached until the next reserve\n",
+                    __func__, g.layers.size());
+                ok = ok && !g.looked_up;
                 continue;
             }
-            if (peak > g.offset && g.ok) {
-                g.lru.reset_slots();
-                g.ok = false;
-                hot_lend_drops++;
+            // per graph that runs: a reused graph is not built again, so build_begin cannot be relied on to clear it
+            g.overlapped = peak > g.offset;
+            if (g.overlapped) {
+                if (g.ok) {
+                    g.lru.reset_slots();
+                    g.ok = false;
+                    hot_lend_drops++;
+                }
+                if (g.looked_up) {
+                    // the graph would read the slots while its own tensors overwrite them
+                    LLAMA_LOG_DEBUG("%s: a graph with lookups reaches into the lent memory, built again without them\n", __func__);
+                    g.skip_next = true;
+                    hot_lend_skips++;
+                    ok = false;
+                }
             }
         }
         return ok;
+    }
+
+    void build_begin() {
+        for (group & g : groups) {
+            g.skip       = g.skip_next;
+            g.skip_next  = false;
+            g.looked_up  = false;
+            g.overlapped = false;
+        }
     }
 
     void log_stats() const {
@@ -2312,8 +2337,9 @@ struct llama_moe_cache::impl {
         };
         log("ubatch <= 8", stats_small);
         if (reserve != nullptr) {
-            LLAMA_LOG_INFO("llama_moe_cache: hot mode: %zu refills (%.1f GiB, %.0f ms), %zu experts swapped in, lent memory overwritten %zu times\n",
-                hot_refills, hot_refill_bytes/1073741824.0, hot_refill_us/1000.0, hot_swapped, hot_lend_drops);
+            LLAMA_LOG_INFO("llama_moe_cache: hot mode: %zu refills (%.1f GiB, %.0f ms), %zu experts swapped in, lent memory overwritten %zu times, "
+                "%zu graphs built again without lookups into it\n",
+                hot_refills, hot_refill_bytes/1073741824.0, hot_refill_us/1000.0, hot_swapped, hot_lend_drops, hot_lend_skips);
         }
         log("ubatch  > 8", stats_large);
         if (stats_copy.hits > 0) {
@@ -2358,8 +2384,12 @@ void llama_moe_cache::hot_lend(ggml_backend_buffer_t buf, size_t offset) {
     pimpl->lend(buf, offset);
 }
 
-bool llama_moe_cache::hot_guard(ggml_backend_buffer_t buf, size_t peak, bool lookups) {
-    return pimpl->guard(buf, peak, lookups);
+void llama_moe_cache::hot_build_begin() {
+    pimpl->build_begin();
+}
+
+bool llama_moe_cache::hot_guard(ggml_backend_buffer_t buf, size_t peak) {
+    return pimpl->guard(buf, peak);
 }
 
 bool llama_moe_cache::hot_extend(size_t size) {
@@ -2437,6 +2467,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     g.cb(slots, "ffn_moe_slots", il);
 
     pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
+    pimpl->groups[pimpl->layers[il].ig].looked_up = true;
 
     // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
     ggml_build_forward_expand(g.gf, slots);

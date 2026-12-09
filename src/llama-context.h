@@ -62,7 +62,7 @@ struct llama_context {
     // hot experts in the compute buffer: after a reserve, lend the memory above the decode graphs to the hot cache
     void hot_lend_compute(llama_memory_context_i * mctx);
     // after a graph is allocated: empties the lent memory if the graph overwrites it, false if the graph must be rebuilt
-    bool hot_guard(bool lookups);
+    bool hot_guard();
     // see llama_hot_cache_extend
     bool hot_extend(size_t size);
     bool hot_extend_tested = false; // LLAMA_HOT_EXTEND_TEST_MIB

@@ -1019,11 +1019,11 @@ bool llama_context::hot_extend(size_t size) {
     return true;
 }
 
-bool llama_context::hot_guard(bool lookups) {
+bool llama_context::hot_guard() {
     if (!moe_cache || model.lm_hot != moe_cache.get() || lm_gpu == nullptr) {
         return true;
     }
-    return model.lm_hot->hot_guard(ggml_backend_sched_get_buffer(sched.get(), lm_gpu), ggml_backend_sched_get_peak(sched.get(), lm_gpu), lookups);
+    return model.lm_hot->hot_guard(ggml_backend_sched_get_buffer(sched.get(), lm_gpu), ggml_backend_sched_get_peak(sched.get(), lm_gpu));
 }
 
 void llama_context::synchronize() {
@@ -1954,6 +1954,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
             //const auto t_start_us = ggml_time_us();
 
+            if (moe_cache && model.lm_hot == moe_cache.get()) {
+                model.lm_hot->hot_build_begin();
+            }
+
             gf = model.build_graph(gparams);
             n_graph_builds++;
 
@@ -1971,7 +1975,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 return nullptr;
             }
 
-            if (hot_guard(ubatch.n_tokens <= 16) || attempt > 0) {
+            if (hot_guard() || attempt > 0) {
                 break;
             }
         }
@@ -2630,7 +2634,7 @@ bool llama_context::decode_layer_major(
             ret = GGML_STATUS_ALLOC_FAILED;
             return false;
         }
-        this->hot_guard(false);
+        this->hot_guard();
 
         // move the crossing tensors of this slice from the compute buffer to the arena of the ubatch
         for (auto & c : u.cross) {
@@ -2760,6 +2764,9 @@ bool llama_context::decode_layer_major(
 
         ggml_backend_sched_reset(sched.get());
         n_graph_builds++;
+        if (moe_cache && model.lm_hot == moe_cache.get()) {
+            model.lm_hot->hot_build_begin(); // its slices are guarded with what this build looked up (nothing: held)
+        }
         if (model.build_graph(graph_params(u.res.get(), u.ubatch, mctx, gtype)) == nullptr) {
             LLAMA_LOG_ERROR("%s: failed to build graph\n", __func__);
             unstage();

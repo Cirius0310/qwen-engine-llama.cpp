@@ -58,10 +58,14 @@ public:
     // hot mode: the memory of the compute buffer buf from offset to its end is free in the graphs that read the cache, put
     // the last layers there in a second group (later calls, for a new compute buffer, move that group there)
     void hot_lend(ggml_backend_buffer_t buf, size_t offset);
-    // before a graph planned in the compute buffer buf runs: peak is its end in buf, lookups if it may read the cache
-    // a graph that overwrites the lent memory empties it, the next lookup refills it
-    // returns false if a graph that reads the cache overlaps the lent memory: the group is disabled, rebuild the graph
-    bool hot_guard(ggml_backend_buffer_t buf, size_t peak, bool lookups);
+    // before each graph build of the context that owns the hot cache: forgets what the last graph looked up
+    void hot_build_begin();
+    // before a graph planned in the compute buffer buf runs: peak is its end in buf
+    // a graph that overwrites the lent memory empties it, and no refill writes it while that graph may run; the next
+    // lookup of a later graph refills it
+    // returns false if the graph looks up the lent group and overlaps it (a prompt whose last layer is cut to the
+    // output rows looks up with a few tokens): rebuild it, the rebuilt graph computes those layers without the cache
+    bool hot_guard(ggml_backend_buffer_t buf, size_t peak);
     // hot mode: a group of the hot experts in a new device buffer of at most size bytes (VRAM freed elsewhere, e.g. by
     // the projector weights in host memory); the layers are split again between the groups, which are emptied
     bool hot_extend(size_t size);
