@@ -33,6 +33,7 @@
 #include <cstring>
 #include <cmath>
 #include <functional>
+#include <thread>
 #include <map>
 #include <numeric>
 #include <regex>
@@ -2188,7 +2189,106 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
+    load_tensors_mtp_q8_0();
+
     return true;
+}
+
+// QWEN4EXP: the routed experts of the MTP layer are BF16 in host memory, and only the drafts read them: the MoE of a
+// draft decode on the CPU, and the uploads of the MTP prompt batches. Q8_0 halves those reads; the target checks
+// every draft token, so the output does not change, only how many drafts it accepts (LLAMA_MTP_Q8_0=0: keep BF16)
+void llama_model_base::load_tensors_mtp_q8_0() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_MTP_Q8_0");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!enabled || arch != LLM_ARCH_QWEN4EXP || no_alloc()) {
+        return;
+    }
+
+    std::vector<ggml_tensor *> tensors;
+    size_t size = 0;
+    const size_t align = 64;
+    for (size_t il = hparams.n_layer(); il < layers.size(); ++il) {
+        const auto & layer = layers[il];
+        for (ggml_tensor * t : { layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps, layer.ffn_gate_up_exps }) {
+            if (t == nullptr || t->type != GGML_TYPE_BF16 || t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer) ||
+                !ggml_is_contiguous(t) || t->ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) != 0) {
+                continue;
+            }
+            tensors.push_back(t);
+            size += GGML_PAD(ggml_row_size(GGML_TYPE_Q8_0, t->ne[0])*ggml_nrows(t), align);
+        }
+    }
+    if (tensors.empty()) {
+        return;
+    }
+
+    // pinned memory of the GPU, for the uploads of the MTP prompt batches
+    ggml_backend_buffer_type_t buft = nullptr;
+    for (const auto & d : devices) {
+        if (ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            buft = ggml_backend_dev_host_buffer_type(d.dev);
+            break;
+        }
+    }
+    ggml_backend_buffer_t buf = buft ? ggml_backend_buft_alloc_buffer(buft, size + align) : nullptr;
+    if (buf == nullptr) {
+        buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size + align);
+    }
+    if (buf == nullptr) {
+        LLAMA_LOG_WARN("%s: failed to allocate %.2f MiB, the MTP experts stay BF16\n", __func__, size/1024.0/1024.0);
+        return;
+    }
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    const int64_t t0 = ggml_time_us();
+    const int n_threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    char * base = (char *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(buf), align);
+    size_t off = 0;
+    size_t bytes_bf16 = 0;
+    for (ggml_tensor * t : tensors) {
+        const int64_t n_per_row = t->ne[0];
+        const int64_t n_rows    = ggml_nrows(t);
+        const size_t  row_q     = ggml_row_size(GGML_TYPE_Q8_0, n_per_row);
+        const ggml_bf16_t * src = (const ggml_bf16_t *) t->data;
+        char * dst = base + off;
+        std::vector<std::thread> workers;
+        for (int it = 0; it < n_threads; ++it) {
+            workers.emplace_back([=]() {
+                std::vector<float> row(n_per_row);
+                for (int64_t ir = it; ir < n_rows; ir += n_threads) {
+                    ggml_bf16_to_fp32_row(src + ir*n_per_row, row.data(), n_per_row);
+                    ggml_quantize_chunk(GGML_TYPE_Q8_0, row.data(), dst + ir*row_q, 0, 1, n_per_row, nullptr);
+                }
+            });
+        }
+        for (auto & w : workers) {
+            w.join();
+        }
+        bytes_bf16 += ggml_nbytes(t);
+
+        // the same tensor, so that the layer and every graph built later see Q8_0
+        t->type  = GGML_TYPE_Q8_0;
+        t->nb[0] = ggml_type_size(GGML_TYPE_Q8_0);
+        t->nb[1] = row_q;
+        for (int i = 2; i < GGML_MAX_DIMS; ++i) {
+            t->nb[i] = t->nb[i - 1]*t->ne[i - 1];
+        }
+        t->data   = dst;
+        t->buffer = buf;
+        off += GGML_PAD(row_q*n_rows, align);
+    }
+
+    // owned with the other model buffers
+    ggml_init_params params = { ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(params));
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    bufs.emplace_back(buf);
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+
+    LLAMA_LOG_INFO("%s: %zu MTP expert tensors BF16 -> Q8_0 (%.2f -> %.2f MiB, %s) in %.0f ms\n", __func__, tensors.size(),
+        bytes_bf16/1024.0/1024.0, off/1024.0/1024.0, ggml_backend_buffer_name(buf), (ggml_time_us() - t0)/1000.0);
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)

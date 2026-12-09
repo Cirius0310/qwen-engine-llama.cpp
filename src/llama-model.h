@@ -1169,6 +1169,9 @@ struct llama_model_base : public llama_model {
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
 
+    // helper: requantize the BF16 routed experts of the MTP layers in host memory to Q8_0 (only drafts read them)
+    void load_tensors_mtp_q8_0();
+
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);
 
