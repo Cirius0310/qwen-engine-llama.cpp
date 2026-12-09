@@ -2375,13 +2375,20 @@ struct llama_moe_cache::impl {
         return (uint32_t) std::min<uint64_t>(kv_cells, GGML_PAD((uint64_t) need + kv_margin, 4096));
     }
 
-    bool kv_lend(ggml_backend_buffer_t alias, std::vector<uint32_t> depth, size_t chunk, uint32_t cells, uint32_t need) {
-        if (!can_add_group() || alias == nullptr || kv_alias != nullptr || depth.empty() || kv_group() >= 0) {
+    // a first call adds the group; a later one (another context lends its K/V too) maps the group again on the new alias
+    // and frees the old one; [*z0, *z1) are the cells whose rows left the group
+    bool kv_lend(ggml_backend_buffer_t alias, std::vector<uint32_t> depth, size_t chunk, uint32_t cells, uint32_t need,
+            uint32_t * z0, uint32_t * z1) {
+        *z0 = *z1 = 0;
+        const int ig_old = kv_group();
+        if (alias == nullptr || depth.empty() || (ig_old < 0 && !can_add_group()) || (ig_old >= 0 && cells != kv_cells)) {
             if (alias != nullptr && alias != kv_alias) {
                 ggml_backend_buffer_free(alias);
             }
             return false;
         }
+        ggml_backend_buffer_t old_alias = kv_alias;
+        const uint32_t old_bound = ig_old >= 0 ? kv_bound : cells;
         kv_alias = alias;
         kv_depth = std::move(depth);
         kv_chunk = chunk;
@@ -2393,15 +2400,47 @@ struct llama_moe_cache::impl {
         const int32_t  n     = kv_slots(bound);
         LLAMA_LOG_INFO("%s: %zu chunks of %.1f MiB of the K/V memory can be lent (cells %u-%u), %d slots from cell %u\n", __func__,
             kv_depth.size(), kv_chunk/1048576.0, kv_depth.back(), cells, n, bound);
-        const size_t ig = add_group(std::max<int32_t>(n, 1), group::KV);
-        if (n < min_slots()) {
-            groups[ig].active = false;
-            kv_bound = kv_cells;
-            return true;
+        size_t ig;
+        if (ig_old >= 0) {
+            ig = (size_t) ig_old;
+            group & g = groups[ig];
+            g.n_slots = std::max<int32_t>(n, 1);
+            g.lru.resize(g.n_slots);
+            g.ok = false;
+        } else {
+            ig = add_group(std::max<int32_t>(n, 1), group::KV);
         }
-        kv_bound = bound;
-        place(ig, kv_alias, 0);
-        repartition();
+        group & g = groups[ig];
+        if (n < min_slots()) {
+            if (old_bound < kv_cells) {
+                *z0 = old_bound;
+                *z1 = kv_cells;
+            }
+            kv_bound = kv_cells;
+            // the views of the old alias go with it
+            if (g.buf != nullptr) {
+                ggml_backend_buffer_free(g.buf);
+                g.buf = nullptr;
+            }
+            g.banks.clear();
+            g.views.assign(layers.size(), {});
+            const bool was_active = g.active;
+            g.active = false;
+            if (was_active) {
+                repartition();
+            }
+        } else {
+            if (bound > old_bound) {
+                *z0 = old_bound;
+                *z1 = bound;
+            }
+            kv_bound = bound;
+            place(ig, kv_alias, 0);
+            repartition();
+        }
+        if (old_alias != nullptr && old_alias != kv_alias) {
+            ggml_backend_buffer_free(old_alias);
+        }
         return true;
     }
 
@@ -2598,8 +2637,9 @@ bool llama_moe_cache::hot_can_extend() const {
     return pimpl->can_add_group();
 }
 
-bool llama_moe_cache::hot_kv_lend(ggml_backend_buffer_t alias, std::vector<uint32_t> depth, size_t chunk, uint32_t n_cells, uint32_t need) {
-    return pimpl->kv_lend(alias, std::move(depth), chunk, n_cells, need);
+bool llama_moe_cache::hot_kv_lend(ggml_backend_buffer_t alias, std::vector<uint32_t> depth, size_t chunk, uint32_t n_cells, uint32_t need,
+        uint32_t * z0, uint32_t * z1) {
+    return pimpl->kv_lend(alias, std::move(depth), chunk, n_cells, need, z0, z1);
 }
 
 bool llama_moe_cache::hot_kv_check(uint32_t need) const {

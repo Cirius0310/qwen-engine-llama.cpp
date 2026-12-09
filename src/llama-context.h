@@ -66,13 +66,20 @@ struct llama_context {
     // see llama_hot_cache_extend
     bool hot_extend(size_t size);
     bool hot_extend_tested = false; // LLAMA_HOT_EXTEND_TEST_MIB
-    // hot experts in the K/V memory of the cells that are not used yet (LLAMA_HOT_KV=0: off), once
+    // hot experts in the K/V memory of the cells that are not used yet (LLAMA_HOT_KV=0: off), once: the context that owns
+    // the hot cache and the MTP draft context register their K/V caches with the owner
     void hot_lend_kv();
     bool hot_kv_tried = false;
     // the K/V caches whose memory can be lent
     std::vector<class llama_kv_cache *> hot_kv_caches() const;
-    // before a K/V cache reads or writes cells [0, need): shrinks or grows the lent group
-    void hot_kv_need(uint32_t need);
+    // owner only: lend the memory of the unused cells of kvs too (all registered caches have the same size)
+    bool hot_kv_register(const std::vector<class llama_kv_cache *> & kvs);
+    // owner only: kvs are freed
+    void hot_kv_unregister(const std::vector<class llama_kv_cache *> & kvs);
+    std::vector<class llama_kv_cache *> hot_kv_srcs;  // owner only: the registered caches, nullptr once unregistered
+    std::vector<uint32_t>               hot_kv_needs; // owner only: [src] the cells the cache reads or writes, last told
+    // owner only: before K/V cache src reads or writes cells [0, need): shrinks or grows the lent group
+    void hot_kv_need(size_t src, uint32_t need);
 
     void synchronize();
 

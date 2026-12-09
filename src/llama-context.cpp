@@ -610,7 +610,8 @@ llama_context::llama_context(
         if (lm_hot_enabled() && !model.no_alloc() && moe_cache == nullptr && model.lm_buf && lm_buft_dev != nullptr && model.lm_hot == nullptr) {
             moe_cache = std::make_unique<llama_moe_cache>(model, false, backend_ptrs, backend_buft, 0, 1.0f, model.lm_buf.get());
             if (moe_cache->hot()) {
-                model.lm_hot = moe_cache.get();
+                model.lm_hot       = moe_cache.get();
+                model.lm_hot_owner = this;
             }
         }
 
@@ -639,7 +640,16 @@ llama_context::~llama_context() {
     synchronize();
 
     if (moe_cache && model.lm_hot == moe_cache.get()) {
-        model.lm_hot = nullptr;
+        // the caches of other contexts stop telling this one what they need
+        for (llama_kv_cache * kv : hot_kv_srcs) {
+            if (kv != nullptr) {
+                kv->set_lend_hook(nullptr);
+            }
+        }
+        model.lm_hot       = nullptr;
+        model.lm_hot_owner = nullptr;
+    } else if (hot_kv_tried && model.lm_hot_owner != nullptr && model.lm_hot_owner != this) {
+        model.lm_hot_owner->hot_kv_unregister(hot_kv_caches());
     }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
@@ -1021,22 +1031,50 @@ void llama_context::hot_lend_kv() {
         const char * env = getenv("LLAMA_HOT_KV");
         return env == nullptr || atoi(env) != 0;
     }();
-    if (!enabled || hot_kv_tried || !moe_cache || model.lm_hot != moe_cache.get() || model.no_alloc() || !memory) {
+    if (!enabled || hot_kv_tried || model.no_alloc() || !memory || model.lm_hot == nullptr || model.lm_hot_owner == nullptr) {
+        return;
+    }
+    const bool owner = moe_cache && model.lm_hot == moe_cache.get() && model.lm_hot_owner == this;
+    // the MTP draft context reads its K/V up to about the target's cells, so its tail is idle too
+    if (!owner && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
         return;
     }
     hot_kv_tried = true;
+    model.lm_hot_owner->hot_kv_register(hot_kv_caches());
+}
 
-    const std::vector<llama_kv_cache *> kvs = hot_kv_caches();
-    if (kvs.empty() || std::any_of(kvs.begin(), kvs.end(), [&](const llama_kv_cache * kv) { return kv->get_size() != kvs[0]->get_size(); })) {
-        return;
+bool llama_context::hot_kv_register(const std::vector<llama_kv_cache *> & kvs) {
+    GGML_ASSERT(model.lm_hot_owner == this);
+    if (kvs.empty()) {
+        return false;
     }
-    // the chunks after the first cells, deepest first: the group shrinks from its end as the context grows
-    std::vector<llama_kv_cache::lend_chunk> chunks;
+    uint32_t size = 0;
+    for (const llama_kv_cache * kv : hot_kv_srcs) {
+        if (kv != nullptr) {
+            size = kv->get_size();
+        }
+    }
     for (const llama_kv_cache * kv : kvs) {
-        kv->get_lend_chunks(4096, chunks);
+        if (size != 0 && kv->get_size() != size) {
+            LLAMA_LOG_WARN("%s: a K/V cache of %u cells, not %u: not lent\n", __func__, kv->get_size(), size);
+            return false;
+        }
+        size = kv->get_size();
+    }
+    for (llama_kv_cache * kv : kvs) {
+        hot_kv_srcs.push_back(kv);
+        hot_kv_needs.push_back(kv->used_cells());
+    }
+    // the chunks after the first cells of every registered cache, deepest first: the group shrinks from its end as the
+    // context grows
+    std::vector<llama_kv_cache::lend_chunk> chunks;
+    for (const llama_kv_cache * kv : hot_kv_srcs) {
+        if (kv != nullptr) {
+            kv->get_lend_chunks(4096, chunks);
+        }
     }
     if (chunks.empty()) {
-        return;
+        return false;
     }
     std::stable_sort(chunks.begin(), chunks.end(), [](const auto & a, const auto & b) { return a.depth > b.depth; });
     std::vector<ggml_backend_buffer_t> bufs;
@@ -1051,23 +1089,28 @@ void llama_context::hot_lend_kv() {
     using alias_vmm_t = ggml_backend_buffer_t (*)(const ggml_backend_buffer_t *, const size_t *, size_t);
     auto alias_vmm = (alias_vmm_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_buffer_alias_vmm");
     if (alias_vmm == nullptr) {
-        return;
+        return false;
     }
     ggml_backend_buffer_t alias = alias_vmm(bufs.data(), offsets.data(), bufs.size());
     if (alias == nullptr) {
         LLAMA_LOG_WARN("%s: failed to map the K/V memory for the hot experts\n", __func__);
-        return;
+        return false;
     }
-    uint32_t need = 0;
-    for (const llama_kv_cache * kv : kvs) {
-        need = std::max(need, kv->used_cells());
-    }
+    const uint32_t need = *std::max_element(hot_kv_needs.begin(), hot_kv_needs.end());
     ggml_backend_sched_synchronize(sched.get());
-    if (!model.lm_hot->hot_kv_lend(alias, std::move(depth), ggml_backend_buffer_get_size(alias)/bufs.size(), kvs[0]->get_size(), need)) {
-        return;
+    uint32_t z0 = 0;
+    uint32_t z1 = 0;
+    if (!model.lm_hot->hot_kv_lend(alias, std::move(depth), ggml_backend_buffer_get_size(alias)/bufs.size(), size, need, &z0, &z1)) {
+        return false;
     }
-    for (llama_kv_cache * kv : kvs) {
-        kv->set_lend_hook([this](uint32_t n) { hot_kv_need(n); });
+    for (size_t i = 0; i < hot_kv_srcs.size(); ++i) {
+        if (hot_kv_srcs[i] == nullptr) {
+            continue;
+        }
+        if (z0 < z1) {
+            hot_kv_srcs[i]->zero_cells(z0, z1);
+        }
+        hot_kv_srcs[i]->set_lend_hook([this, i](uint32_t n) { hot_kv_need(i, n); });
     }
     // the graphs point at the views of the old groups
     for (auto & res : gf_res_prev) {
@@ -1076,20 +1119,38 @@ void llama_context::hot_lend_kv() {
     gf_res_reserve->reset();
     gf_res_prev_active = nullptr;
     ggml_backend_sched_reset(sched.get());
+    return true;
 }
 
-void llama_context::hot_kv_need(uint32_t need) {
-    if (!model.lm_hot->hot_kv_check(need)) {
+void llama_context::hot_kv_unregister(const std::vector<llama_kv_cache *> & kvs) {
+    // their chunks stay mapped in the group (the alias keeps the memory), nobody else uses them
+    for (size_t i = 0; i < hot_kv_srcs.size(); ++i) {
+        if (hot_kv_srcs[i] != nullptr && std::find(kvs.begin(), kvs.end(), hot_kv_srcs[i]) != kvs.end()) {
+            hot_kv_srcs[i]->set_lend_hook(nullptr);
+            hot_kv_srcs[i]  = nullptr;
+            hot_kv_needs[i] = 0;
+        }
+    }
+}
+
+void llama_context::hot_kv_need(size_t src, uint32_t need) {
+    hot_kv_needs[src] = need;
+    // every cache keeps the cells it read or wrote last (a later, smaller need of one cache must not lend the cells
+    // another one still uses)
+    const uint32_t n = *std::max_element(hot_kv_needs.begin(), hot_kv_needs.end());
+    if (!model.lm_hot->hot_kv_check(n)) {
         return;
     }
     // the device may still read the slots
     ggml_backend_sched_synchronize(sched.get());
     uint32_t z0 = 0;
     uint32_t z1 = 0;
-    model.lm_hot->hot_kv_resize(need, &z0, &z1);
+    model.lm_hot->hot_kv_resize(n, &z0, &z1);
     if (z0 < z1) {
-        for (llama_kv_cache * kv : hot_kv_caches()) {
-            kv->zero_cells(z0, z1);
+        for (llama_kv_cache * kv : hot_kv_srcs) {
+            if (kv != nullptr) {
+                kv->zero_cells(z0, z1);
+            }
         }
     }
     // the next graph is built with the new views

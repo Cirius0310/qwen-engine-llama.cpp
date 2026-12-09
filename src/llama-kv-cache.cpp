@@ -278,7 +278,8 @@ llama_kv_cache::llama_kv_cache(
     auto lend_alloc = [&](ggml_context_ptr & ctx, ggml_backend_buffer_type_t buft) -> ggml_backend_buffer_t {
         static const bool enabled = [] { const char * env = getenv("LLAMA_HOT_KV"); return env == nullptr || atoi(env) != 0; }();
         ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
-        if (!enabled || no_alloc || n_stream != 1 || other || dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        // a transposed V has no row per cell
+        if (!enabled || no_alloc || n_stream != 1 || other || this->v_trans || dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
             return nullptr;
         }
         using alloc_vmm_t = ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t, size_t, size_t *);
