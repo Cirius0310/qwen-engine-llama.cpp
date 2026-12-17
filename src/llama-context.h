@@ -61,6 +61,13 @@ struct llama_context {
 
     // hot experts in the compute buffer: after a reserve, lend the memory above the decode graphs to the hot cache
     void hot_lend_compute(llama_memory_context_i * mctx);
+    // owner only: register or unregister another context's (e.g. MTP's) lent compute buffer tail
+    void hot_lend_register(uint32_t lend_id, ggml_backend_t lender, ggml_backend_buffer_t buf, size_t offset);
+    void hot_lend_unregister(uint32_t lend_id);
+    bool           hot_compute_lent    = false;    // MTP: this context lent its compute buffer tail to model.lm_hot_owner
+    ggml_backend_t hot_lend_gpu        = nullptr;  // MTP: GPU backend whose compute buffer is lent
+    size_t         hot_lend_offset     = SIZE_MAX; // offset of lent tail in this context's GPU compute buffer
+    bool           hot_prev_overlapped = false;    // previous graph's layout reached past hot_lend_offset
     // after a graph is allocated: empties the lent memory if the graph overwrites it, false if the graph must be rebuilt
     bool hot_guard();
     // see llama_hot_cache_extend

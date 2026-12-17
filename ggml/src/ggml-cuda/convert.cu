@@ -3,8 +3,6 @@
 
 #include <cstdint>
 
-#define CUDA_Q8_0_NE_ALIGN 2048
-
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static __global__ void dequantize_block(const void * __restrict__ vx, dst_t * __restrict__ y,
         const int64_t ne00, const int64_t ne01,
@@ -41,22 +39,32 @@ static __global__ void dequantize_block(const void * __restrict__ vx, dst_t * __
 }
 
 // has_rows: rows of k elements, block (x, y) converts part y of row rows[x] (row 0 for x == n_rows, nothing for negative entries)
-template <bool need_check, bool has_rows>
+// compact: writes row rows[x] sequentially to output row x (zeros for negative entries)
+template <bool need_check, bool has_rows, bool compact = false>
 static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, half * __restrict__ y, const int64_t k,
         const int32_t * __restrict__ rows, const int64_t n_rows) {
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
     constexpr int nint = CUDA_Q8_0_NE_ALIGN/sizeof(int) + WARP_SIZE;
 
-    const int64_t i01   = has_rows && blockIdx.x < n_rows ? rows[blockIdx.x] : 0;
+    const int64_t i01   = has_rows && (compact || blockIdx.x < n_rows) ? rows[blockIdx.x] : 0;
     const int64_t ipart = has_rows ? blockIdx.y : blockIdx.x;
+    const int64_t i0    = CUDA_Q8_0_NE_ALIGN*ipart;
+    half2 * y2 = (half2 *) (y + (compact ? (int64_t) blockIdx.x : i01)*k + i0);
 
     if (i01 < 0) {
+        if constexpr (compact) {
+#pragma unroll
+            for (int iy = 0; iy < CUDA_Q8_0_NE_ALIGN; iy += 2*WARP_SIZE) {
+                if (need_check && i0 + iy + 2*threadIdx.x >= k) {
+                    return;
+                }
+                y2[iy/2 + threadIdx.x] = make_half2(0.0f, 0.0f);
+            }
+        }
         return; // padding
     }
 
-    const int64_t   i0 = CUDA_Q8_0_NE_ALIGN*ipart;
     const int * x0 = ((int *) vx) + i01*(k/QK8_0)*sizeof(block_q8_0)/sizeof(int) + ipart * nint;
-    half2 * y2 = (half2 *) (y + i01*k + i0);
 
     __shared__ int vals[nint];
 
@@ -302,6 +310,21 @@ static void dequantize_block_q8_0_f16_rows_cuda(const void * vx, half * y, const
     } else {
         const bool need_check = true;
         dequantize_block_q8_0_f16<need_check, true><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, ne00, rows, n_rows);
+    }
+}
+
+static void dequantize_block_q8_0_f16_rows_compact_cuda(const void * vx, half * y, const int64_t ne00, const int64_t ne01,
+        const int32_t * rows, const int64_t n_rows, cudaStream_t stream) {
+    GGML_UNUSED(ne01);
+    const int64_t nparts = (ne00 + CUDA_Q8_0_NE_ALIGN - 1) / CUDA_Q8_0_NE_ALIGN;
+    GGML_ASSERT(n_rows > 0 && nparts <= 65535 && (ne00/QK8_0*sizeof(block_q8_0)) % sizeof(int) == 0);
+    const dim3 num_blocks(n_rows, nparts, 1);
+    if (ne00 % CUDA_Q8_0_NE_ALIGN == 0) {
+        const bool need_check = false;
+        dequantize_block_q8_0_f16<need_check, true, true><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, ne00, rows, n_rows);
+    } else {
+        const bool need_check = true;
+        dequantize_block_q8_0_f16<need_check, true, true><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, ne00, rows, n_rows);
     }
 }
 
@@ -706,6 +729,13 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
     if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         return dequantize_block_q8_0_f16_rows_cuda;
+    }
+    return nullptr;
+}
+
+to_fp16_rows_cuda_t ggml_get_to_fp16_rows_compact_cuda(ggml_type type) {
+    if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+        return dequantize_block_q8_0_f16_rows_compact_cuda;
     }
     return nullptr;
 }

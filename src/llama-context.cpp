@@ -648,8 +648,14 @@ llama_context::~llama_context() {
         }
         model.lm_hot       = nullptr;
         model.lm_hot_owner = nullptr;
-    } else if (hot_kv_tried && model.lm_hot_owner != nullptr && model.lm_hot_owner != this) {
-        model.lm_hot_owner->hot_kv_unregister(hot_kv_caches());
+    } else if (model.lm_hot_owner != nullptr && model.lm_hot_owner != this) {
+        if (hot_compute_lent) {
+            model.lm_hot_owner->hot_lend_unregister(1);
+            hot_compute_lent = false;
+        }
+        if (hot_kv_tried) {
+            model.lm_hot_owner->hot_kv_unregister(hot_kv_caches());
+        }
     }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
@@ -826,6 +832,16 @@ void llama_context::sched_reserve() {
         res->reset();
     }
 
+    // detach any lent compute buffer alias before sched_new() frees the old compute buffer
+    if (moe_cache && model.lm_hot == moe_cache.get()) {
+        synchronize();
+        model.lm_hot->hot_lend(nullptr, 0, 0, nullptr);
+    } else if (hot_compute_lent && model.lm_hot_owner != nullptr && model.lm_hot_owner != this) {
+        synchronize();
+        model.lm_hot_owner->hot_lend_unregister(1);
+        hot_compute_lent = false;
+    }
+
     sched_new({
         /*.max_nodes  =*/ max_nodes,
         /*.parallel   =*/ cparams.pipeline_parallel,
@@ -967,12 +983,83 @@ void llama_context::sched_reserve() {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
+void llama_context::hot_lend_register(uint32_t lend_id, ggml_backend_t lender, ggml_backend_buffer_t buf, size_t offset) {
+    GGML_ASSERT(model.lm_hot_owner == this);
+    if (!moe_cache || model.lm_hot != moe_cache.get()) {
+        return;
+    }
+    synchronize();
+    model.lm_hot->hot_lend(buf, offset, lend_id, lender);
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_reserve->reset();
+    gf_res_prev_active = nullptr;
+    ggml_backend_sched_reset(sched.get());
+}
+
+void llama_context::hot_lend_unregister(uint32_t lend_id) {
+    hot_lend_register(lend_id, nullptr, nullptr, 0);
+}
+
 void llama_context::hot_lend_compute(llama_memory_context_i * mctx) {
     static const bool enabled = [] {
         const char * env = getenv("LLAMA_HOT_LEND");
         return env == nullptr || atoi(env) != 0;
     }();
-    if (!enabled || !moe_cache || model.lm_hot != moe_cache.get() || lm_gpu == nullptr || model.no_alloc()) {
+    if (!enabled || model.no_alloc()) {
+        return;
+    }
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        static const bool mtp_enabled = [] {
+            const char * env = getenv("LLAMA_HOT_LEND_MTP");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        if (!mtp_enabled || model.lm_hot == nullptr || model.lm_hot_owner == nullptr ||
+                model.lm_hot_owner == this || model.lm_hot_owner->lm_gpu == nullptr) {
+            return;
+        }
+        ggml_backend_dev_t target_dev = ggml_backend_get_device(model.lm_hot_owner->lm_gpu);
+        hot_lend_gpu = nullptr;
+        for (const auto & b : backends) {
+            if (ggml_backend_get_device(b.get()) == target_dev) {
+                hot_lend_gpu = b.get();
+                break;
+            }
+        }
+        if (hot_lend_gpu == nullptr) {
+            return;
+        }
+        const uint32_t n_tokens = std::min<uint32_t>(4, cparams.n_ubatch);
+        ggml_backend_buffer_t buf = nullptr;
+        size_t peak = SIZE_MAX;
+        if (graph_reserve(n_tokens, cparams.n_seq_max, cparams.n_seq_max, mctx) != nullptr) {
+            buf  = ggml_backend_sched_get_buffer(sched.get(), hot_lend_gpu);
+            peak = ggml_backend_sched_get_peak(sched.get(), hot_lend_gpu);
+        }
+        if (buf == nullptr || peak == SIZE_MAX) {
+            LLAMA_LOG_WARN("%s: the MTP decode graph could not be measured, its compute buffer is not lent\n", __func__);
+            model.lm_hot_owner->hot_lend_unregister(1);
+            hot_compute_lent    = false;
+            hot_lend_offset     = SIZE_MAX;
+            hot_prev_overlapped = false;
+        } else {
+            const char * env = getenv("LLAMA_HOT_MTP_LEND_MARGIN_MIB");
+            const size_t margin = (size_t) (env ? atoi(env) : 32) << 20;
+            const size_t offset = GGML_PAD(peak + margin, 1u << 20);
+            LLAMA_LOG_INFO("%s: a %u-token MTP graph uses %.1f MiB of the %.1f MiB compute buffer\n", __func__,
+                n_tokens, peak/1048576.0, ggml_backend_buffer_get_size(buf)/1048576.0);
+            model.lm_hot_owner->hot_lend_register(1, hot_lend_gpu, buf, offset);
+            hot_compute_lent    = true;
+            hot_lend_offset     = offset;
+            hot_prev_overlapped = false;
+        }
+        gf_res_reserve->reset();
+        gf_res_prev_active = nullptr;
+        ggml_backend_sched_reset(sched.get());
+        return;
+    }
+    if (!moe_cache || model.lm_hot != moe_cache.get() || lm_gpu == nullptr) {
         return;
     }
     // test only: grow the compute buffer with a larger graph, so that runs at -ub 16 (llama-perplexity) have memory to lend
@@ -991,13 +1078,18 @@ void llama_context::hot_lend_compute(llama_memory_context_i * mctx) {
     }
     if (buf == nullptr || peak == SIZE_MAX) {
         LLAMA_LOG_WARN("%s: the decode graph could not be measured, the compute buffer is not lent\n", __func__);
-        model.lm_hot->hot_lend(nullptr, 0);
+        model.lm_hot->hot_lend(nullptr, 0, 0, nullptr);
+        hot_lend_offset     = SIZE_MAX;
+        hot_prev_overlapped = false;
     } else {
         const char * env = getenv("LLAMA_HOT_LEND_MARGIN_MIB");
         const size_t margin = (size_t) (env ? atoi(env) : 64) << 20;
+        const size_t offset = GGML_PAD(peak + margin, 1u << 20);
         LLAMA_LOG_INFO("%s: a %u-token graph uses %.1f MiB of the %.1f MiB compute buffer\n", __func__,
             n_tokens, peak/1048576.0, ggml_backend_buffer_get_size(buf)/1048576.0);
-        model.lm_hot->hot_lend(buf, GGML_PAD(peak + margin, 1u << 20));
+        model.lm_hot->hot_lend(buf, offset, 0, lm_gpu);
+        hot_lend_offset     = offset;
+        hot_prev_overlapped = false;
     }
     // test only: a hot group in a buffer of its own (as the server does with the VRAM of the projector weights), for
     // llama-perplexity, once
@@ -1006,6 +1098,9 @@ void llama_context::hot_lend_compute(llama_memory_context_i * mctx) {
         model.lm_hot->hot_extend((size_t) atoi(env) << 20);
     }
     // the reserved graph points at the old views of the lent group
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
     gf_res_reserve->reset();
     gf_res_prev_active = nullptr;
     ggml_backend_sched_reset(sched.get());
@@ -1182,10 +1277,17 @@ bool llama_context::hot_extend(size_t size) {
 }
 
 bool llama_context::hot_guard() {
-    if (!moe_cache || model.lm_hot != moe_cache.get() || lm_gpu == nullptr) {
-        return true;
+    if (moe_cache && model.lm_hot == moe_cache.get() && lm_gpu != nullptr) {
+        const size_t peak = ggml_backend_sched_get_peak(sched.get(), lm_gpu);
+        hot_prev_overlapped = peak > hot_lend_offset;
+        return model.lm_hot->hot_guard(ggml_backend_sched_get_buffer(sched.get(), lm_gpu), peak, 0);
     }
-    return model.lm_hot->hot_guard(ggml_backend_sched_get_buffer(sched.get(), lm_gpu), ggml_backend_sched_get_peak(sched.get(), lm_gpu));
+    if (hot_compute_lent && model.lm_hot != nullptr && hot_lend_gpu != nullptr) {
+        const size_t peak = ggml_backend_sched_get_peak(sched.get(), hot_lend_gpu);
+        hot_prev_overlapped = peak > hot_lend_offset;
+        return model.lm_hot->hot_guard(ggml_backend_sched_get_buffer(sched.get(), hot_lend_gpu), peak, 1);
+    }
+    return true;
 }
 
 void llama_context::synchronize() {
@@ -2104,9 +2206,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
+        if (hot_compute_lent) {
+            hot_guard();
+        }
         n_reused++;
     } else {
         // a second build when the graph read hot experts lent by the compute buffer and overlaps them (see hot_guard)
+        bool hot_repacked = false;
         for (int attempt = 0; ; ++attempt) {
             gf_res_prev_active = nullptr;
             res->reset();
@@ -2129,6 +2235,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
                 ret = GGML_STATUS_FAILED;
                 return nullptr;
+            }
+
+            // if the previous graph overlapped the lent compute buffer tail, a smaller graph with the same
+            // topology would reuse the large layout's high offsets in ggml_gallocr; re-pack tightly first
+            if (!hot_repacked && hot_prev_overlapped && ubatch.n_tokens <= (hot_compute_lent ? 4u : 16u)) {
+                if (!ggml_backend_sched_reserve(sched.get(), gf)) {
+                    LLAMA_LOG_ERROR("%s: failed to repack graph\n", __func__);
+                    ret = GGML_STATUS_ALLOC_FAILED;
+                    return nullptr;
+                }
+                hot_prev_overlapped = false;
+                hot_repacked = true;
+                --attempt;
+                continue;
             }
 
             if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {

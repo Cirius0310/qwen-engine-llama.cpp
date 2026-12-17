@@ -2062,6 +2062,7 @@ private:
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
+                common_speculative_flush(spec.get(), slot.id);
                 if (slot.prompt_save(*prompt_cache)) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                     prompt_cache->update();
@@ -2081,6 +2082,7 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
+        common_speculative_flush(spec.get(), slot.id);
         slot.prompt_save(*prompt_cache);
 
         const auto lora = get_task_lora(task);
@@ -2902,6 +2904,7 @@ private:
         GGML_ASSERT(child_slots.size() == parent_task.child_tasks.size());
         for (auto * slot : child_slots) {
             // keep the state that the child task is about to overwrite
+            common_speculative_flush(spec.get(), slot->id);
             if (prompt_cache && slot->prompt_save(*prompt_cache)) {
                 prompt_cache->update();
             }
@@ -2993,6 +2996,7 @@ private:
         cur.update_pos(n_tokens_new, pos_min, pos_max);
 
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        common_speculative_flush(spec.get(), slot.id);
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         if (i_batch_spec >= 0) {
@@ -3154,6 +3158,7 @@ private:
         std::vector<uint8_t> data_dft;
         std::vector<uint8_t> data_spec;
         if (ctx_dft != nullptr) {
+            common_speculative_flush(spec.get(), slot.id);
             data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
             llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
         }
@@ -3185,6 +3190,7 @@ private:
     // the draft starts empty unless the file holds a draft state that fits the draft context
     size_t load_slot_draft(const std::string & filepath, size_t offset, server_slot & slot) const {
         if (ctx_dft != nullptr) {
+            common_speculative_discard(spec.get(), slot.id);
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
         }
         std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
@@ -4563,6 +4569,7 @@ private:
 
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
+                    common_speculative_flush(spec.get(), slot.id);
                     slot.mem.seq_rm(slot.id, p0, -1);
 
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
@@ -5209,6 +5216,7 @@ private:
 
             if (!process_token(result, slot)) {
                 // release slot because of stop condition
+                common_speculative_flush(spec.get(), slot.id);
                 slot.print_timings();
                 send_final_response(slot);
                 slot.release();
@@ -5286,6 +5294,7 @@ private:
                         GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 
                         if (slot.ctx_dft) {
+                            common_speculative_discard(spec.get(), slot.id);
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                         }
 
@@ -5353,6 +5362,7 @@ private:
                 slot.stats.n_gen += 1;
 
                 if (!process_token(result, slot)) {
+                    common_speculative_flush(spec.get(), slot.id);
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();

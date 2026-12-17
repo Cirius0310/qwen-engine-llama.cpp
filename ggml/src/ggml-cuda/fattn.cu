@@ -886,6 +886,132 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return tile_kernel;
 }
 
+int64_t ggml_cuda_flash_attn_ext_get_sparse_compact_rows(
+        const int device, const ggml_tensor * dst, const int ncols1, const int ncols2, const bool use_sparse) {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_FA_SPARSE_COMPACT");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!enabled || !use_sparse) {
+        return 0;
+    }
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[5];
+    if (kv_rows != nullptr || mask == nullptr || K->ne[1] != V->ne[1]) {
+        return 0;
+    }
+    const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+    if (V_is_K_view || K->ne[3] != 1 || V->ne[3] != 1) {
+        return 0;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!fp16_available(cc)) {
+        return 0;
+    }
+    auto can_compact_tensor = [](const ggml_tensor * t) -> bool {
+        if (t->type != GGML_TYPE_Q8_0 || !ggml_is_contiguously_allocated(t)) {
+            return false;
+        }
+        const size_t bs = ggml_blck_size(t->type);
+        const size_t ts = ggml_type_size(t->type);
+        if (t->nb[2]*bs != t->ne[0]*ts || t->nb[1] != t->ne[2]*t->nb[2]) {
+            return false;
+        }
+        const int64_t ne00   = t->ne[0]*t->ne[2];
+        const int64_t nparts = (ne00 + CUDA_Q8_0_NE_ALIGN - 1) / CUDA_Q8_0_NE_ALIGN;
+        return nparts <= 65535 && (ne00/QK8_0*sizeof(block_q8_0)) % sizeof(int) == 0;
+    };
+    if (!can_compact_tensor(K) || !can_compact_tensor(V)) {
+        return 0;
+    }
+    const int32_t n_kv_max_query = ggml_get_op_params_i32(dst, 4);
+    if (n_kv_max_query <= 0) {
+        return 0;
+    }
+    const int64_t n_kv_max   = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
+    const int64_t n_lists    = int64_t((Q->ne[1] + ncols1 - 1) / ncols1) * mask->ne[3];
+    const int64_t n_rows     = n_kv_max * n_lists;
+    const int64_t ne00       = K->ne[0]*K->ne[2];
+    const int64_t nparts     = (ne00 + CUDA_Q8_0_NE_ALIGN - 1) / CUDA_Q8_0_NE_ALIGN;
+    const int64_t nparts_all = (ne00*K->ne[1] + CUDA_Q8_0_NE_ALIGN - 1) / CUDA_Q8_0_NE_ALIGN;
+    // Always compact for decode/reserve graphs (Q->ne[1] <= 16) to keep compute peak small;
+    // for larger prefill batches, only compact when it launches strictly fewer dequant blocks than full linear conversion.
+    if (n_rows <= 0 || n_rows >= K->ne[1] || (Q->ne[1] > 16 && n_rows*nparts >= nparts_all)) {
+        return 0;
+    }
+    GGML_UNUSED(ncols2);
+    return n_rows;
+}
+
+static int64_t ggml_cuda_flash_attn_ext_mma_f16_get_sparse_compact_rows(const int device, const ggml_tensor * dst) {
+#if defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(device, dst);
+    return 0;
+#else
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * V = dst->src[2];
+    float logit_softcap = 0.0f;
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    if (logit_softcap != 0.0f) {
+        return 0;
+    }
+    const int cc  = ggml_cuda_info().devices[device].cc;
+    const int DKQ = (int) Q->ne[0];
+    const int DV  = (int) V->ne[0];
+
+    int ncols2 = 0;
+    if ((DKQ == 256 && DV == 256) || (DKQ == 512 && DV == 512)) {
+        ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
+    } else if (DKQ == 576 && DV == 512) {
+        const ggml_tensor * K = dst->src[1];
+        const int gqa_ratio = (int) (Q->ne[2] / K->ne[2]);
+        if (amd_mfma_available(cc) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 16)) {
+            ncols2 = 16;
+        } else if (gqa_ratio == 20 && GGML_CUDA_CC_IS_NVIDIA(cc)) {
+            if (cc >= GGML_CUDA_CC_GB10) {
+                ncols2 = Q->ne[1] <= 8 ? 16 : 4;
+            } else if (cc >= GGML_CUDA_CC_BLACKWELL) {
+                ncols2 = (Q->ne[1] <= 4 && K->ne[1] >= 65536) ? 16 : 4;
+            } else if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
+                ncols2 = Q->ne[1] <= 4 ? 16 : 4;
+            } else if (cc >= GGML_CUDA_CC_TURING) {
+                ncols2 = Q->ne[1] <= 4 ? (K->ne[1] <= 16384 ? 16 : 32) : 4;
+            } else {
+                ncols2 = 4;
+            }
+        } else {
+            ncols2 = gqa_ratio % 16 == 0 ? 16 : 4;
+        }
+    } else {
+        return 0;
+    }
+
+    int ncols1 = 0;
+    const bool has_wide_sparse = ncols2 > 0 && ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
+    if (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2) &&
+            !(has_wide_sparse && Q->ne[1] > 32/ncols2) &&
+            ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
+        ncols1 = 1;
+    } else if (ncols2 <= 8 && turing_mma_available(cc) && Q->ne[1] <= 8/ncols2) {
+        ncols1 = 8/ncols2;
+    } else if (ncols2 <= 16 && Q->ne[1] <= 16/ncols2) {
+        ncols1 = 16/ncols2;
+    } else if (Q->ne[1] <= 32/ncols2 || (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) ||
+            (GGML_CUDA_CC_IS_AMD(cc) && DKQ > 256)) {
+        ncols1 = 32/ncols2;
+    } else {
+        ncols1 = 64/ncols2;
+    }
+
+    const bool use_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, ncols1, ncols2) &&
+        ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, ncols1, ncols2);
+    return ggml_cuda_flash_attn_ext_get_sparse_compact_rows(device, dst, ncols1, ncols2, use_sparse);
+#endif // defined(GGML_USE_MUSA)
+}
+
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
 
@@ -900,12 +1026,17 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
     bool need_f16_K = false;
     bool need_f16_V = false;
+    int64_t compact_rows = 0;
 
     switch (kernel) {
         case BEST_FATTN_KERNEL_TILE:
+            need_f16_K = true;
+            need_f16_V = true;
+            break;
         case BEST_FATTN_KERNEL_MMA_F16:
             need_f16_K = true;
             need_f16_V = true;
+            compact_rows = ggml_cuda_flash_attn_ext_mma_f16_get_sparse_compact_rows(device, dst);
             break;
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
@@ -917,7 +1048,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     }
 
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
-        ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, need_f16_K, need_f16_V);
+        ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, need_f16_K, need_f16_V, compact_rows);
 
     return f16_extra.end - (uintptr_t) dst->data;
 }

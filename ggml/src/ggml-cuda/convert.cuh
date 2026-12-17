@@ -2,6 +2,7 @@
 #include "common.cuh"
 
 #define CUDA_DEQUANTIZE_BLOCK_SIZE 256
+#define CUDA_Q8_0_NE_ALIGN 2048
 
 template<typename T>
 using to_t_cuda_t = void (*)(const void * x, T * y, int64_t k, cudaStream_t stream);
@@ -36,6 +37,9 @@ typedef void (*to_fp16_rows_cuda_t)(const void * x, half * y,
     int64_t ne00, int64_t ne01, const int32_t * rows, int64_t n_rows, cudaStream_t stream);
 
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type);
+
+// for ne01 contiguous rows of ne00 elements, converts rows[0..n_rows) compactly into y[0..n_rows), negative entries write zeros
+to_fp16_rows_cuda_t ggml_get_to_fp16_rows_compact_cuda(ggml_type type);
 
 template<typename dst_t, typename src_t>
  __host__ __device__ inline dst_t ggml_cuda_cast(src_t x) {

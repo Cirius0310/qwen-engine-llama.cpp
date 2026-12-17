@@ -95,6 +95,12 @@ void common_speculative_draft(common_speculative * spec);
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 
+// flush any deferred catch-up tokens into the draft context KV cache (seq_id < 0: all sequences)
+void common_speculative_flush(common_speculative * spec, llama_seq_id seq_id);
+
+// discard any deferred catch-up tokens (e.g. after rolling back or clearing the draft context KV cache)
+void common_speculative_discard(common_speculative * spec, llama_seq_id seq_id);
+
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
