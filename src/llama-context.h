@@ -527,6 +527,9 @@ private:
     ggml_backend_ptr           lm_copy;               // a stream of its own for the uploads
     ggml_backend_event_ptr     lm_ev_free[2];         // a slot is free
     bool lm_running = false;
+    // reusable pinned host buffers for decode_layer_major (avoid per-ubatch cudaMallocHost/cudaFreeHost)
+    std::vector<ggml_backend_buffer_ptr> lm_leafs_pool;
+    std::vector<ggml_backend_buffer_ptr> lm_host_pool;
 
     void lm_init();
 
@@ -548,6 +551,8 @@ private:
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
+    // separate host buffer for embd_nextn so growing logits/sampling outputs never reallocates it
+    ggml_backend_buffer_ptr buf_embd_nextn;
 
     // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
     ggml_context_ptr        ctx_layer_inp_dev;

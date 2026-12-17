@@ -52,6 +52,7 @@ public:
     // computed on the CPU, and the cached experts are the most used ones by decayed counts, swapped in a few at a time
     // the buffer is lent to prefills: hot_invalidate before it is overwritten, the next lookup refills the slots
     bool hot() const;
+    bool hot_reserve_valid() const;
     void hot_invalidate();
     // while held, graphs get no lookups: a prefill that stages its experts in the buffer can end with a ubatch of a few tokens
     void hot_hold(bool hold);

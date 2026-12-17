@@ -6416,22 +6416,49 @@ struct ggml_tensor * ggml_sleep(
 
 // the op only reads a; its result is a single value that nothing reads (a view of b would keep b allocated until the
 // end of the graph, since the result has no consumers)
+struct ggml_tensor * ggml_prefetch_if(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        size_t                n_bytes,
+        struct ggml_tensor  * slots,
+        size_t                cum_bytes,
+        size_t                bytes_per_miss,
+        int32_t               min_misses,
+        int32_t               valid_limit) {
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+    ggml_format_name(result, "%s (prefetch)", a->name);
+
+    const size_t n = n_bytes == 0 || n_bytes > ggml_nbytes(a) ? ggml_nbytes(a) : n_bytes;
+    struct {
+        uint64_t n_bytes;
+        uint64_t cum_bytes;
+        uint64_t bytes_per_miss;
+        int32_t  min_misses;
+        int32_t  valid_limit;
+    } params = {
+        (uint64_t) n,
+        (uint64_t) cum_bytes,
+        (uint64_t) bytes_per_miss,
+        min_misses,
+        valid_limit,
+    };
+    ggml_set_op_params(result, &params, sizeof(params));
+
+    result->op     = GGML_OP_PREFETCH;
+    result->src[0] = b;
+    result->src[1] = a;
+    result->src[2] = slots;
+
+    return result;
+}
+
 struct ggml_tensor * ggml_prefetch(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
         struct ggml_tensor  * b,
         size_t                n_bytes) {
-    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
-    ggml_format_name(result, "%s (prefetch)", a->name);
-
-    const size_t n = n_bytes == 0 || n_bytes > ggml_nbytes(a) ? ggml_nbytes(a) : n_bytes;
-    ggml_set_op_params(result, &n, sizeof(n));
-
-    result->op     = GGML_OP_PREFETCH;
-    result->src[0] = b;
-    result->src[1] = a;
-
-    return result;
+    return ggml_prefetch_if(ctx, a, b, n_bytes, NULL, 0, 0, 0, 0);
 }
 
 // ggml_cross_entropy_loss

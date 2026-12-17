@@ -1056,11 +1056,15 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 
     if ((is_equal(mul_mat_id_glu_ops, ops) || is_equal(mul_mat_glu_ops, ops)) &&
         ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
-        const ggml_tensor * ffn_gate = cgraph->nodes[node_idx];
-        const ggml_tensor * ffn_up   = cgraph->nodes[node_idx + 1];
         const ggml_tensor * glu      = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * ffn_gate = glu->src[0];
+        const ggml_tensor * ffn_up   = glu->src[1];
 
-        if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
+        const bool pair_ok =
+            (ffn_gate == cgraph->nodes[node_idx] && ffn_up == cgraph->nodes[node_idx + 1]) ||
+            (ffn_gate == cgraph->nodes[node_idx + 1] && ffn_up == cgraph->nodes[node_idx]);
+
+        if (pair_ok && ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
             // mmvq quantizes src1 into a pool buffer before the matmul writes, so the output may overlap src1
             const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up);
             int out_nodes[] = { node_idx + 2 };

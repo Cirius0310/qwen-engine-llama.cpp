@@ -1153,7 +1153,10 @@ void llama_context::hot_kv_need(size_t src, uint32_t need) {
             }
         }
     }
-    // the next graph is built with the new views
+    // the next graph is built with the new views (reset all cached graphs in case repartition moved layers)
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
     gf_res_prev_active = nullptr;
 }
 
@@ -2513,9 +2516,41 @@ bool llama_context::use_mtp_stage(uint32_t n_tokens) const {
         const char * env = getenv("LLAMA_MTP_STAGE");
         return env == nullptr || atoi(env) != 0;
     }();
+    static const uint32_t min_hot = [] {
+        const char * env = getenv("LLAMA_MTP_STAGE_MIN_HOT");
+        return env && *env ? (uint32_t) std::max(0, atoi(env)) : 2048u;
+    }();
 
-    return enabled && model.arch == LLM_ARCH_QWEN4EXP && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-        n_tokens > cparams.n_ubatch && moe_cache == nullptr;
+    if (!enabled || model.arch != LLM_ARCH_QWEN4EXP || cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP ||
+            n_tokens <= cparams.n_ubatch || moe_cache != nullptr) {
+        return false;
+    }
+
+    // staging into model.lm_buf invalidates the target's hot expert reserve (~2.4 GiB, ~230 ms refill);
+    // when the reserve is still hot and each MTP ubatch computes its host experts on the CPU without
+    // per-ubatch offload uploads, computing a few ubatches on the CPU is faster than wiping and refilling it
+    if (model.lm_hot != nullptr && model.lm_hot->hot_reserve_valid() && n_tokens <= min_hot) {
+        ggml_tensor probe = {};
+        probe.op    = GGML_OP_MUL_MAT_ID;
+        probe.type  = GGML_TYPE_F32;
+        probe.ne[0] = 1;
+        probe.ne[1] = model.hparams.n_expert_used_max();
+        probe.ne[2] = std::min<int64_t>(n_tokens, cparams.n_ubatch);
+        probe.ne[3] = 1;
+        bool offloads = false;
+        for (const auto & b : backends) {
+            if (ggml_backend_dev_type(ggml_backend_get_device(b.get())) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                    ggml_backend_offload_op(b.get(), &probe)) {
+                offloads = true;
+                break;
+            }
+        }
+        if (!offloads) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 llama_memory_recurrent * llama_context::mem_recr() const {
@@ -2601,6 +2636,44 @@ bool llama_context::decode_layer_major(
     ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(gpu));
     GGML_ASSERT(buft_host != nullptr);
 
+    // acquire/recycle pinned host buffers across ubatches and prefills to avoid per-ubatch cudaMallocHost/cudaFreeHost
+    auto acquire_pinned = [&](std::vector<ggml_backend_buffer_ptr> & pool, size_t need, size_t min_alloc) -> ggml_backend_buffer_ptr {
+        size_t best_idx  = SIZE_MAX;
+        size_t best_size = SIZE_MAX;
+        for (size_t i = 0; i < pool.size(); ++i) {
+            const size_t sz = ggml_backend_buffer_get_size(pool[i].get());
+            if (sz >= need && sz < best_size) {
+                best_size = sz;
+                best_idx  = i;
+            }
+        }
+        if (best_idx != SIZE_MAX) {
+            ggml_backend_buffer_ptr res = std::move(pool[best_idx]);
+            pool[best_idx] = std::move(pool.back());
+            pool.pop_back();
+            return res;
+        }
+        // drop one undersized idle buffer from the pool before allocating a larger one so the pool does not grow stale
+        if (!pool.empty()) {
+            pool.pop_back();
+        }
+        size_t alloc_sz = min_alloc;
+        while (alloc_sz < need) {
+            alloc_sz = alloc_sz < (size_t(64) << 20) ? alloc_sz * 2 : GGML_PAD(need, size_t(16) << 20);
+        }
+        return ggml_backend_buffer_ptr(ggml_backend_buft_alloc_buffer(buft_host, alloc_sz));
+    };
+    auto recycle_pinned = [&](std::vector<lm_ubatch_state> & states) {
+        for (auto & u : states) {
+            if (u.buf_leafs) {
+                lm_leafs_pool.push_back(std::move(u.buf_leafs));
+            }
+            if (u.buf_host) {
+                lm_host_pool.push_back(std::move(u.buf_host));
+            }
+        }
+    };
+
     static const bool stats = getenv("LLAMA_EXPERT_STATS") != nullptr && atoi(getenv("LLAMA_EXPERT_STATS")) != 0;
     const int64_t t_start_us = ggml_time_us();
     size_t n_bytes_staged = 0;
@@ -2636,10 +2709,12 @@ bool llama_context::decode_layer_major(
         stager_end();
         stager = std::make_unique<lm_stager>(gpu, lm_copy.get(), ev_free, model.lm_buf.get(), lm_slot_off, stage_layers);
     };
+    std::vector<lm_ubatch_state> st;
     auto unstage = [&]() {
         // on failure: stop the uploads, the device may still read the slots
         stager_end();
         ggml_backend_sched_synchronize(sched.get());
+        recycle_pinned(st);
     };
 
     // scratch graph for the slices
@@ -2647,8 +2722,6 @@ bool llama_context::decode_layer_major(
     std::vector<uint8_t> slice_meta(ggml_graph_overhead_custom(max_nodes, false));
     ggml_context_ptr slice_ctx(ggml_init({ slice_meta.size(), slice_meta.data(), true }));
     ggml_cgraph * gf_slice = ggml_new_graph_custom(slice_ctx.get(), max_nodes, false);
-
-    std::vector<lm_ubatch_state> st;
 
     struct running_guard {
         bool & flag;
@@ -2757,7 +2830,7 @@ bool llama_context::decode_layer_major(
             }
         }
         if (leafs_size > 0) {
-            u.buf_leafs.reset(ggml_backend_buft_alloc_buffer(buft_host, leafs_size));
+            u.buf_leafs = acquire_pinned(lm_leafs_pool, leafs_size, 256u << 10);
             if (!u.buf_leafs) {
                 ret = GGML_STATUS_ALLOC_FAILED;
                 return false;
@@ -2803,7 +2876,7 @@ bool llama_context::decode_layer_major(
             GGML_ASSERT(c.t->buffer != nullptr);
             if (ggml_backend_buffer_is_host(c.t->buffer)) {
                 if (!u.buf_host) {
-                    u.buf_host.reset(ggml_backend_buft_alloc_buffer(buft_host, u.arena_size));
+                    u.buf_host = acquire_pinned(lm_host_pool, u.arena_size, 4u << 20);
                     if (!u.buf_host) {
                         ret = GGML_STATUS_ALLOC_FAILED;
                         return false;
@@ -2879,8 +2952,9 @@ bool llama_context::decode_layer_major(
         }
         stager_end();
 
-        // the arenas go away with st: wait for the device
+        // the arenas go away with st: wait for the device, then recycle the pinned host buffers
         ggml_backend_sched_synchronize(sched.get());
+        recycle_pinned(st);
 
         for (const auto & u : st) {
             n_tokens += u.ubatch.n_tokens;
@@ -3992,10 +4066,19 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         output_ids.resize(n_batch);
     }
 
+    auto * buft = ggml_backend_cpu_buffer_type();
+    // try to use the host buffer of the device where the output tensor is allocated for faster transfer to system memory
+    auto * output_dev = model.dev_output();
+    auto * output_dev_host_buft = output_dev ? ggml_backend_dev_host_buffer_type(output_dev) : nullptr;
+    if (output_dev_host_buft) {
+        buft = output_dev_host_buft;
+    }
+
     const size_t prev_size = buf_output ? ggml_backend_buffer_get_size(buf_output.get()) : 0;
-    const size_t new_size  =
-        (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
-        (                                                                         backend_token_count) * sizeof(llama_token);
+    const size_t new_size  = std::max<size_t>(
+        (logits.size + embd.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
+        (                                                       backend_token_count) * sizeof(llama_token),
+        4096);
 
     // alloc only when more than the current capacity is required
     // TODO: also consider shrinking the buffer
@@ -4011,25 +4094,33 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
             buf_output = nullptr;
             logits.data = nullptr;
             embd.data = nullptr;
-            embd_nextn.data = nullptr;
             for (auto & layer_inp : embd_layer_inp) {
                 layer_inp = {nullptr, 0};
             }
         }
 
-        auto * buft = ggml_backend_cpu_buffer_type();
-        // try to use the host buffer of the device where the output tensor is allocated for faster transfer to system memory
-        auto * output_dev = model.dev_output();
-        auto * output_dev_host_buft = output_dev ? ggml_backend_dev_host_buffer_type(output_dev) : nullptr;
-        if (output_dev_host_buft) {
-            buft = output_dev_host_buft;
-        }
         buf_output.reset(ggml_backend_buft_alloc_buffer(buft, new_size));
         if (buf_output == nullptr) {
             LLAMA_LOG_ERROR("%s: failed to allocate output buffer of size %.2f MiB\n", __func__, new_size / (1024.0 * 1024.0));
             return 0;
         }
         ggml_backend_buffer_clear(buf_output.get(), 0);
+    }
+
+    const size_t nextn_prev_size = buf_embd_nextn ? ggml_backend_buffer_get_size(buf_embd_nextn.get()) : 0;
+    const size_t nextn_new_size  = has_embd_nextn ? embd_nextn.size * sizeof(float) : 0;
+    if (nextn_new_size > 0 && (!buf_embd_nextn || nextn_prev_size < nextn_new_size)) {
+        if (buf_embd_nextn) {
+            synchronize();
+            buf_embd_nextn = nullptr;
+            embd_nextn.data = nullptr;
+        }
+        buf_embd_nextn.reset(ggml_backend_buft_alloc_buffer(buft, nextn_new_size));
+        if (buf_embd_nextn == nullptr) {
+            LLAMA_LOG_ERROR("%s: failed to allocate embd_nextn buffer of size %.2f MiB\n", __func__, nextn_new_size / (1024.0 * 1024.0));
+            return 0;
+        }
+        ggml_backend_buffer_clear(buf_embd_nextn.get(), 0);
     }
 
     float * output_base = (float *) ggml_backend_buffer_get_base(buf_output.get());
@@ -4043,8 +4134,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     embd = has_embd ? buffer_view<float>{(float *) (base + offset), embd.size} : buffer_view<float>{nullptr, 0};
     offset += embd.size * sizeof(float);
 
-    embd_nextn = has_embd_nextn ? buffer_view<float>{(float *) (base + offset), embd_nextn.size} : buffer_view<float>{nullptr, 0};
-    offset += embd_nextn.size * sizeof(float);
+    embd_nextn = has_embd_nextn ? buffer_view<float>{(float *) ggml_backend_buffer_get_base(buf_embd_nextn.get()), embd_nextn.size} : buffer_view<float>{nullptr, 0};
 
     for (uint32_t il = 0; il < embd_layer_inp.size(); ++il) {
         if (cparams.embeddings_layer_inp[il] && !cparams.embeddings_layer_inp_dev) {

@@ -2706,6 +2706,21 @@ extern "C" {
             struct ggml_tensor  * b,
             size_t                n_bytes);
 
+    // Conditional prefetch gated on device-side slot miss count in `slots` (I32 contiguous tensor on device).
+    // Counts entries in `slots` with id < 0 || id >= valid_limit; if < min_misses, skips the prefetch.
+    // When bytes_per_miss > 0, caps total prefetched bytes across a chain starting at cum_bytes to
+    // (n_miss - min_misses + 1) * bytes_per_miss.
+    GGML_API struct ggml_tensor * ggml_prefetch_if(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            size_t                n_bytes,
+            struct ggml_tensor  * slots,
+            size_t                cum_bytes,
+            size_t                bytes_per_miss,
+            int32_t               min_misses,
+            int32_t               valid_limit);
+
     // loss function
 
     GGML_API struct ggml_tensor * ggml_cross_entropy_loss(
