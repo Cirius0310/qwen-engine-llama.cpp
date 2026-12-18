@@ -1681,10 +1681,12 @@ std::string server_task_result_metrics::to_metrics() {
 json server_task_result_slot_save_load::to_json() {
     if (is_save) {
         return json {
-            { "id_slot",   id_slot },
-            { "filename",  filename },
-            { "n_saved",   n_tokens },
-            { "n_written", n_bytes },
+            { "id_slot",              id_slot },
+            { "filename",             filename },
+            { "n_saved",              n_tokens },
+            { "n_written",            n_bytes },
+            { "n_prompt_cache_saved", n_prompt_cache },
+            { "hot_cache_saved",      has_hot_cache },
             { "timings", {
                 { "save_ms", t_ms }
             }},
@@ -1692,10 +1694,12 @@ json server_task_result_slot_save_load::to_json() {
     }
 
     return json {
-        { "id_slot",    id_slot },
-        { "filename",   filename },
-        { "n_restored", n_tokens },
-        { "n_read",     n_bytes },
+        { "id_slot",                 id_slot },
+        { "filename",                filename },
+        { "n_restored",              n_tokens },
+        { "n_read",                  n_bytes },
+        { "n_prompt_cache_restored", n_prompt_cache },
+        { "hot_cache_restored",      has_hot_cache },
         { "timings", {
             { "restore_ms", t_ms }
         }},

@@ -1286,6 +1286,30 @@ bool llama_context::hot_extend(size_t size) {
     return true;
 }
 
+size_t llama_context::hot_state_get(uint8_t * dst, size_t size) {
+    if (!moe_cache || model.lm_hot != moe_cache.get() || model.no_alloc()) {
+        return 0;
+    }
+    synchronize();
+    return model.lm_hot->hot_state_get(dst, size);
+}
+
+bool llama_context::hot_state_set(const uint8_t * src, size_t size) {
+    if (!moe_cache || model.lm_hot != moe_cache.get() || model.no_alloc()) {
+        return false;
+    }
+    synchronize();
+    return model.lm_hot->hot_state_set(src, size);
+}
+
+bool llama_context::hot_counts_save_file() {
+    if (!moe_cache || model.lm_hot != moe_cache.get() || model.no_alloc()) {
+        return false;
+    }
+    synchronize();
+    return model.lm_hot->hot_counts_save_file();
+}
+
 bool llama_context::hot_guard() {
     if (moe_cache && model.lm_hot == moe_cache.get() && lm_gpu != nullptr) {
         const size_t peak = ggml_backend_sched_get_peak(sched.get(), lm_gpu);
@@ -6774,6 +6798,18 @@ int32_t llama_decode(
 
 bool llama_hot_cache_extend(llama_context * ctx, size_t size) {
     return ctx->hot_extend(size);
+}
+
+size_t llama_hot_cache_get_state(llama_context * ctx, uint8_t * dst, size_t size) {
+    return ctx->hot_state_get(dst, size);
+}
+
+bool llama_hot_cache_set_state(llama_context * ctx, const uint8_t * src, size_t size) {
+    return ctx->hot_state_set(src, size);
+}
+
+bool llama_hot_cache_save_file(llama_context * ctx) {
+    return ctx->hot_counts_save_file();
 }
 
 void llama_engine_stats_get(const llama_model * model, llama_engine_stats * stats) {

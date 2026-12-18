@@ -1798,6 +1798,12 @@ extern "C" {
     // size 0: only whether ctx has a hot cache that can take more memory
     LLAMA_API bool llama_hot_cache_extend(struct llama_context * ctx, size_t size);
 
+    // serialize/restore hot-expert frequency counts across server restarts (~40 KiB)
+    // dst == NULL returns required size (0 if no hot cache or no counts yet)
+    LLAMA_API size_t llama_hot_cache_get_state(struct llama_context * ctx, uint8_t * dst, size_t size);
+    LLAMA_API bool   llama_hot_cache_set_state(struct llama_context * ctx, const uint8_t * src, size_t size);
+    LLAMA_API bool   llama_hot_cache_save_file(struct llama_context * ctx);
+
     //
     // training
     //

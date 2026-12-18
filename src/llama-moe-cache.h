@@ -85,6 +85,10 @@ public:
     void hot_kv_resize(uint32_t need, uint32_t * z0, uint32_t * z1);
     // fills the hot_* fields
     void get_engine_stats(llama_engine_stats & st) const;
+    // hot mode: serialize/restore decayed per-(layer, expert) counts across server restarts (~40 KiB)
+    size_t hot_state_get(uint8_t * dst, size_t size) const;
+    bool   hot_state_set(const uint8_t * src, size_t size);
+    bool   hot_counts_save_file() const;
 
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;

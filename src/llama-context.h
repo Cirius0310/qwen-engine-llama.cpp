@@ -72,6 +72,9 @@ struct llama_context {
     bool hot_guard();
     // see llama_hot_cache_extend
     bool hot_extend(size_t size);
+    size_t hot_state_get(uint8_t * dst, size_t size);
+    bool   hot_state_set(const uint8_t * src, size_t size);
+    bool   hot_counts_save_file();
     bool hot_extend_tested = false; // LLAMA_HOT_EXTEND_TEST_MIB
     // hot experts in the K/V memory of the cells that are not used yet (LLAMA_HOT_KV=0: off), once: the context that owns
     // the hot cache and the MTP draft context register their K/V caches with the owner

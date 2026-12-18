@@ -1156,6 +1156,18 @@ struct llama_moe_cache::impl {
     int64_t routing_every = 4;
     int64_t routing_steps = 0;
     bool    routing_on    = false; // the current step is written
+    std::string hot_counts_path;   // LLAMA_HOT_COUNTS_FILE: persisted hot-expert counts across restarts
+
+    static constexpr uint32_t HOT_STATE_MAGIC   = 0x43544F48u; // "HOTC"
+    static constexpr uint32_t HOT_STATE_VERSION = 1u;
+
+    struct hot_state_header {
+        uint32_t magic;
+        uint32_t version;
+        uint32_t n_layer;
+        uint32_t n_expert;
+        int64_t  hot_lookups;
+    };
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
             ggml_backend_buffer_t reserve) :
@@ -1176,6 +1188,9 @@ struct llama_moe_cache::impl {
                     LLAMA_LOG_WARN("%s: cannot open the routing log %s: %s\n", __func__, path, strerror(errno));
                 }
                 routing_every = std::max<int64_t>(1, (int64_t) env("LLAMA_ROUTING_EVERY", (double) routing_every));
+            }
+            if (const char * path = getenv("LLAMA_HOT_COUNTS_FILE"); path != nullptr && *path && strcmp(path, "0") != 0) {
+                hot_counts_path = path;
             }
         }
         for (size_t i = 0; i < backends.size(); ++i) {
@@ -1565,6 +1580,9 @@ struct llama_moe_cache::impl {
                     hot_first = (int32_t) il;
                 }
             }
+            if (!hot_counts_path.empty()) {
+                hot_counts_load_file();
+            }
         }
 
         if (!no_alloc && reserve == nullptr) {
@@ -1684,6 +1702,9 @@ struct llama_moe_cache::impl {
 
     ~impl() {
         hot_swap_stop();
+        if (!hot_counts_path.empty()) {
+            hot_counts_save_file();
+        }
         log_stats();
         for (group & g : groups) {
             if (g.buf != nullptr) {
@@ -2029,6 +2050,143 @@ struct llama_moe_cache::impl {
     float hot_value(int32_t il, int32_t key) const {
         const int64_t dt = hot_clock[il] - hot_last[key];
         return dt > 0 ? hot_cnt[key]*std::exp2(-(float) dt/hot_half) : hot_cnt[key];
+    }
+
+    size_t hot_state_get(uint8_t * dst, size_t size) const {
+        if (reserve == nullptr || layers.empty() || hot_cnt.empty()) {
+            return 0;
+        }
+        if (hot_lookups == 0 && !hot_prefill_counted) {
+            return 0;
+        }
+        const uint32_t n_layer  = (uint32_t) layers.size();
+        const uint32_t n_expert = (uint32_t) (hot_cnt.size() / layers.size());
+        const size_t   need     = sizeof(hot_state_header) + (size_t) n_layer * n_expert * sizeof(float);
+        if (dst == nullptr) {
+            return need;
+        }
+        if (size < need) {
+            return 0;
+        }
+        const hot_state_header hdr = {
+            HOT_STATE_MAGIC,
+            HOT_STATE_VERSION,
+            n_layer,
+            n_expert,
+            hot_lookups,
+        };
+        memcpy(dst, &hdr, sizeof(hdr));
+        float * out = reinterpret_cast<float *>(dst + sizeof(hdr));
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            for (uint32_t e = 0; e < n_expert; ++e) {
+                const int32_t key = (int32_t) (il * n_expert + e);
+                float v = hot_value((int32_t) il, key);
+                if (!std::isfinite(v) || v < 0.0f) {
+                    v = 0.0f;
+                }
+                out[key] = v;
+            }
+        }
+        return need;
+    }
+
+    bool hot_state_set(const uint8_t * src, size_t size) {
+        if (reserve == nullptr || layers.empty() || hot_cnt.empty() || src == nullptr || size < sizeof(hot_state_header)) {
+            return false;
+        }
+        hot_state_header hdr = {};
+        memcpy(&hdr, src, sizeof(hdr));
+        const uint32_t n_layer  = (uint32_t) layers.size();
+        const uint32_t n_expert = (uint32_t) (hot_cnt.size() / layers.size());
+        const size_t   expected = sizeof(hot_state_header) + (size_t) n_layer * n_expert * sizeof(float);
+        if (hdr.magic != HOT_STATE_MAGIC || hdr.version != HOT_STATE_VERSION ||
+                hdr.n_layer != n_layer || hdr.n_expert != n_expert || size != expected) {
+            LLAMA_LOG_WARN("llama_moe_cache: ignoring mismatched hot-expert state (size=%zu, expected=%zu)\n", size, expected);
+            return false;
+        }
+        const float * in = reinterpret_cast<const float *>(src + sizeof(hdr));
+        std::vector<float> next_cnt(hot_cnt.size(), 0.0f);
+        size_t n_nonzero = 0;
+        for (size_t i = 0; i < next_cnt.size(); ++i) {
+            const float v = in[i];
+            if (std::isfinite(v) && v > 0.0f) {
+                next_cnt[i] = v;
+                n_nonzero++;
+            }
+        }
+        if (n_nonzero == 0) {
+            return false;
+        }
+        hot_swap_sync(false);
+        for (const auto & d : devices) {
+            ggml_backend_synchronize(d.backend);
+        }
+        hot_cnt = std::move(next_cnt);
+        hot_last.assign(hot_cnt.size(), 0);
+        hot_clock.assign(layers.size(), 0);
+        hot_lookups = std::max<int64_t>(0, hdr.hot_lookups);
+        hot_prefill_counted = true;
+        for (group & g : groups) {
+            if (g.n_slots == 0) {
+                continue;
+            }
+            g.lru.reset_slots();
+            std::fill(g.lru.clock.begin(), g.lru.clock.end(), 0);
+            g.ok = false;
+        }
+        LLAMA_LOG_INFO("llama_moe_cache: restored hot-expert counts (%zu nonzero entries, lookups = %lld)\n",
+            n_nonzero, (long long) hot_lookups);
+        return true;
+    }
+
+    bool hot_counts_save_file() const {
+        if (hot_counts_path.empty()) {
+            return false;
+        }
+        const size_t need = hot_state_get(nullptr, 0);
+        if (need == 0) {
+            return false;
+        }
+        std::vector<uint8_t> buf(need);
+        if (hot_state_get(buf.data(), buf.size()) != need) {
+            return false;
+        }
+        const std::string tmp = hot_counts_path + ".tmp." + std::to_string((long) getpid());
+        {
+            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+            if (!ofs || !ofs.write(reinterpret_cast<const char *>(buf.data()), (std::streamsize) buf.size())) {
+                std::remove(tmp.c_str());
+                LLAMA_LOG_WARN("llama_moe_cache: failed to write hot-expert counts to '%s'\n", tmp.c_str());
+                return false;
+            }
+        }
+        if (std::rename(tmp.c_str(), hot_counts_path.c_str()) != 0) {
+            std::remove(tmp.c_str());
+            LLAMA_LOG_WARN("llama_moe_cache: failed to rename hot-expert counts to '%s': %s\n", hot_counts_path.c_str(), strerror(errno));
+            return false;
+        }
+        return true;
+    }
+
+    bool hot_counts_load_file() {
+        if (hot_counts_path.empty()) {
+            return false;
+        }
+        std::ifstream ifs(hot_counts_path, std::ios::binary | std::ios::ate);
+        if (!ifs) {
+            return false;
+        }
+        const std::streampos end = ifs.tellg();
+        if (end <= 0) {
+            return false;
+        }
+        std::vector<uint8_t> buf((size_t) end);
+        ifs.seekg(0, std::ios::beg);
+        if (!ifs.read(reinterpret_cast<char *>(buf.data()), end)) {
+            LLAMA_LOG_WARN("llama_moe_cache: failed to read hot-expert counts from '%s'\n", hot_counts_path.c_str());
+            return false;
+        }
+        return hot_state_set(buf.data(), buf.size());
     }
 
     // hot mode: count the distinct experts in ids (the lookup of layer il)
@@ -3244,6 +3402,18 @@ void llama_moe_cache::get_engine_stats(llama_engine_stats & st) const {
     st.hot_swapped   = p.hot_swapped;
     st.hot_refill_ms = p.hot_refill_us/1000.0;
     st.hot_swap_ms   = p.hot_swap_us/1000.0;
+}
+
+size_t llama_moe_cache::hot_state_get(uint8_t * dst, size_t size) const {
+    return pimpl->hot_state_get(dst, size);
+}
+
+bool llama_moe_cache::hot_state_set(const uint8_t * src, size_t size) {
+    return pimpl->hot_state_set(src, size);
+}
+
+bool llama_moe_cache::hot_counts_save_file() const {
+    return pimpl->hot_counts_save_file();
 }
 
 void llama_moe_cache::hot_hold(bool hold) {

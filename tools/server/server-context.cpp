@@ -3273,6 +3273,304 @@ private:
         return n_read;
     }
 
+    // hot-expert frequency counts (~40 KiB) follow the draft state so restarts stay warm on step 1
+    static constexpr uint32_t SLOT_HOT_MAGIC   = 0x544F4853; // "SHOT"
+    static constexpr uint32_t SLOT_HOT_VERSION = 1;
+
+    bool save_slot_hot_cache(const std::string & filepath, const server_slot & slot, size_t & n_written, bool & saved) const {
+        n_written = 0;
+        saved = false;
+        const size_t n = llama_hot_cache_get_state(ctx_tgt, nullptr, 0);
+        if (n == 0) {
+            return true;
+        }
+        std::vector<uint8_t> data(n);
+        if (llama_hot_cache_get_state(ctx_tgt, data.data(), data.size()) != n) {
+            return true;
+        }
+        // also flush LLAMA_HOT_COUNTS_FILE now so counts survive even an abrupt stop after slot save
+        llama_hot_cache_save_file(ctx_tgt);
+
+        std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
+        if (!ofs) {
+            SLT_WRN(slot, "failed to append hot-expert counts to '%s'\n", filepath.c_str());
+            return false;
+        }
+        const uint32_t magic   = SLOT_HOT_MAGIC;
+        const uint32_t version = SLOT_HOT_VERSION;
+        ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
+        ckpt_write(ofs, &version, sizeof(version), n_written);
+        ckpt_write_buf(ofs, data, n_written);
+        ofs.flush();
+        if (!ofs) {
+            SLT_WRN(slot, "failed to append hot-expert counts to '%s' - appendix is incomplete\n", filepath.c_str());
+            return false;
+        }
+        saved = true;
+        SLT_INF(slot, "appended hot-expert counts (%.1f KiB) to '%s'\n", (float) n_written / 1024.0f, filepath.c_str());
+        return true;
+    }
+
+    size_t load_slot_hot_cache(const std::string & filepath, size_t offset, const server_slot & slot, bool & restored) const {
+        restored = false;
+        std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
+        const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
+        if (!ifs || file_size < offset || !ifs.seekg(offset)) {
+            return 0;
+        }
+        const size_t n_avail = file_size - offset;
+        size_t n_read = 0;
+        uint32_t magic   = 0;
+        uint32_t version = 0;
+        if (!ckpt_read(ifs, &magic, sizeof(magic), n_read) || magic != SLOT_HOT_MAGIC) {
+            return 0;
+        }
+        std::vector<uint8_t> data;
+        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_HOT_VERSION ||
+            !ckpt_read_buf(ifs, data, n_avail, n_read)) {
+            SLT_WRN(slot, "invalid hot-expert counts appendix in '%s' - ignored\n", filepath.c_str());
+            return 0;
+        }
+        restored = llama_hot_cache_set_state(ctx_tgt, data.data(), data.size());
+        if (restored) {
+            SLT_INF(slot, "restored hot-expert counts (%.1f KiB) from '%s'\n", (float) n_read / 1024.0f, filepath.c_str());
+        } else {
+            SLT_WRN(slot, "hot-expert counts in '%s' could not be applied - ignored\n", filepath.c_str());
+        }
+        return n_read;
+    }
+
+    // --cache-ram prompt cache entries follow hot-expert counts so parent/branch KV caches survive run_exclusive restarts
+    static constexpr uint32_t SLOT_PCACHE_MAGIC   = 0x41435053; // "SPCA"
+    static constexpr uint32_t SLOT_PCACHE_VERSION = 1;
+
+    bool save_slot_prompt_cache(const std::string & filepath, const server_slot & slot,
+            size_t max_entries, size_t max_mib, size_t & n_written, size_t & n_saved) const {
+        n_written = 0;
+        n_saved   = 0;
+        if (!prompt_cache || prompt_cache->states.empty() || max_entries == 0) {
+            return true;
+        }
+        const size_t max_bytes = max_mib > 0 ? max_mib * 1024ull * 1024ull : SIZE_MAX;
+
+        struct sel_entry {
+            const server_prompt_cache_state * state;
+            std::vector<char> packed;
+        };
+        std::vector<sel_entry> selected;
+        size_t total_bytes = 0;
+
+        // newest entries live at the back (e.g. parent orchestrator suspended when a subagent took slot 0)
+        for (auto it = prompt_cache->states.rbegin(); it != prompt_cache->states.rend(); ++it) {
+            if (selected.size() >= max_entries) {
+                break;
+            }
+            if (!it->prompt.lora.empty() || it->prompt.tokens.empty() || it->data.main.empty()) {
+                continue;
+            }
+            const size_t entry_bytes = it->size();
+            if (!selected.empty() && total_bytes + entry_bytes > max_bytes) {
+                continue;
+            }
+            std::vector<char> packed;
+            try {
+                packed = it->prompt.tokens.serialize();
+            } catch (const std::exception & err) {
+                SLT_WRN(slot, "skipping unserializable prompt cache entry: %s\n", err.what());
+                continue;
+            }
+            selected.push_back({ &(*it), std::move(packed) });
+            total_bytes += entry_bytes;
+        }
+        if (selected.empty()) {
+            return true;
+        }
+        // restore chronological order (oldest -> newest) so states.back() remains the newest on load
+        std::reverse(selected.begin(), selected.end());
+
+        std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
+        if (!ofs) {
+            SLT_WRN(slot, "failed to append prompt cache to '%s'\n", filepath.c_str());
+            return false;
+        }
+        const uint32_t magic      = SLOT_PCACHE_MAGIC;
+        const uint32_t version    = SLOT_PCACHE_VERSION;
+        const uint32_t count      = (uint32_t) selected.size();
+        const uint32_t n_ctx_slot = (uint32_t) slot.n_ctx;
+        const uint32_t n_vocab    = (uint32_t) llama_vocab_n_tokens(vocab);
+        const uint8_t  has_dft    = ctx_dft != nullptr ? 1 : 0;
+        const uint8_t  has_mtmd   = mctx != nullptr ? 1 : 0;
+        const uint16_t reserved   = 0;
+
+        ckpt_write(ofs, &magic,      sizeof(magic),      n_written);
+        ckpt_write(ofs, &version,    sizeof(version),    n_written);
+        ckpt_write(ofs, &count,      sizeof(count),      n_written);
+        ckpt_write(ofs, &n_ctx_slot, sizeof(n_ctx_slot), n_written);
+        ckpt_write(ofs, &n_vocab,    sizeof(n_vocab),    n_written);
+        ckpt_write(ofs, &has_dft,    sizeof(has_dft),    n_written);
+        ckpt_write(ofs, &has_mtmd,   sizeof(has_mtmd),   n_written);
+        ckpt_write(ofs, &reserved,   sizeof(reserved),   n_written);
+
+        for (const auto & item : selected) {
+            const auto & st = *item.state;
+            ckpt_write_buf(ofs, item.packed,  n_written);
+            ckpt_write_buf(ofs, st.data.main, n_written);
+            ckpt_write_buf(ofs, st.data.drft, n_written);
+            const uint32_t n_ckpt = (uint32_t) st.prompt.checkpoints.size();
+            ckpt_write(ofs, &n_ckpt, sizeof(n_ckpt), n_written);
+            for (const auto & ckpt : st.prompt.checkpoints) {
+                const auto & cur = *ckpt;
+                ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
+                ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
+                ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
+                ckpt_write_buf(ofs, cur.data_tgt,  n_written);
+                ckpt_write_buf(ofs, cur.data_dft,  n_written);
+                ckpt_write_buf(ofs, cur.data_spec, n_written);
+            }
+        }
+        ofs.flush();
+        if (!ofs) {
+            SLT_WRN(slot, "failed to append prompt cache to '%s' - appendix is incomplete\n", filepath.c_str());
+            return false;
+        }
+        n_saved = selected.size();
+        SLT_INF(slot, "appended %zu prompt cache entry(ies) (%.3f MiB) to '%s'\n",
+                n_saved, (float) n_written / 1024 / 1024, filepath.c_str());
+        return true;
+    }
+
+    size_t load_slot_prompt_cache(const std::string & filepath, size_t offset, const server_slot & slot, size_t & n_restored) {
+        n_restored = 0;
+        if (!prompt_cache) {
+            return 0;
+        }
+        std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
+        const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
+        if (!ifs || file_size < offset || !ifs.seekg(offset)) {
+            return 0;
+        }
+        const size_t n_avail = file_size - offset;
+        size_t n_read = 0;
+        uint32_t magic      = 0;
+        uint32_t version    = 0;
+        uint32_t count      = 0;
+        uint32_t n_ctx_slot = 0;
+        uint32_t n_vocab    = 0;
+        uint8_t  has_dft    = 0;
+        uint8_t  has_mtmd   = 0;
+        uint16_t reserved   = 0;
+        if (!ckpt_read(ifs, &magic, sizeof(magic), n_read) || magic != SLOT_PCACHE_MAGIC) {
+            return 0;
+        }
+        if (!ckpt_read(ifs, &version,    sizeof(version),    n_read) || version != SLOT_PCACHE_VERSION ||
+            !ckpt_read(ifs, &count,      sizeof(count),      n_read) ||
+            !ckpt_read(ifs, &n_ctx_slot, sizeof(n_ctx_slot), n_read) ||
+            !ckpt_read(ifs, &n_vocab,    sizeof(n_vocab),    n_read) ||
+            !ckpt_read(ifs, &has_dft,    sizeof(has_dft),    n_read) ||
+            !ckpt_read(ifs, &has_mtmd,   sizeof(has_mtmd),   n_read) ||
+            !ckpt_read(ifs, &reserved,   sizeof(reserved),   n_read)) {
+            SLT_WRN(slot, "invalid prompt cache appendix header in '%s' - ignored\n", filepath.c_str());
+            return 0;
+        }
+        if (n_vocab != (uint32_t) llama_vocab_n_tokens(vocab) ||
+            n_ctx_slot > (uint32_t) slot.n_ctx ||
+            (has_dft != 0) != (ctx_dft != nullptr) ||
+            (has_mtmd != 0 && mctx == nullptr)) {
+            SLT_WRN(slot, "prompt cache appendix in '%s' does not match server config - ignored\n", filepath.c_str());
+            return 0;
+        }
+
+        std::list<server_prompt_cache_state> loaded;
+        for (uint32_t i = 0; i < count; ++i) {
+            std::vector<char> packed_bytes;
+            common_state_data data_main;
+            common_state_data data_drft;
+            uint32_t n_ckpt = 0;
+            if (!ckpt_read_buf(ifs, packed_bytes, n_avail, n_read) ||
+                !ckpt_read_buf(ifs, data_main,    n_avail, n_read) ||
+                !ckpt_read_buf(ifs, data_drft,    n_avail, n_read) ||
+                !ckpt_read(ifs, &n_ckpt, sizeof(n_ckpt), n_read)) {
+                SLT_WRN(slot, "truncated prompt cache appendix in '%s' - ignored\n", filepath.c_str());
+                return 0;
+            }
+            if (packed_bytes.empty() || packed_bytes.size() % sizeof(llama_token) != 0 || data_main.empty()) {
+                SLT_WRN(slot, "invalid prompt cache entry in '%s' - ignored\n", filepath.c_str());
+                return 0;
+            }
+
+            std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
+            for (uint32_t c = 0; c < n_ckpt; ++c) {
+                auto ckpt = std::make_shared<common_prompt_checkpoint>();
+                auto & cur = *ckpt;
+                cur.id_task = -1;
+                if (!ckpt_read(ifs, &cur.n_tokens, sizeof(cur.n_tokens), n_read) ||
+                    !ckpt_read(ifs, &cur.pos_min,  sizeof(cur.pos_min),  n_read) ||
+                    !ckpt_read(ifs, &cur.pos_max,  sizeof(cur.pos_max),  n_read) ||
+                    !ckpt_read_buf(ifs, cur.data_tgt,  n_avail, n_read) ||
+                    !ckpt_read_buf(ifs, cur.data_dft,  n_avail, n_read) ||
+                    !ckpt_read_buf(ifs, cur.data_spec, n_avail, n_read) ||
+                    cur.data_tgt.empty()) {
+                    SLT_WRN(slot, "invalid prompt cache checkpoint in '%s' - ignored\n", filepath.c_str());
+                    return 0;
+                }
+                checkpoints.push_back(std::move(ckpt));
+                if (checkpoints.size() > (size_t) params_base.n_ctx_checkpoints) {
+                    checkpoints.pop_front();
+                }
+            }
+
+            llama_tokens packed(packed_bytes.size() / sizeof(llama_token));
+            memcpy(packed.data(), packed_bytes.data(), packed_bytes.size());
+            server_tokens restored;
+            try {
+                restored = server_tokens::deserialize(packed, mctx != nullptr);
+            } catch (const std::exception & err) {
+                SLT_WRN(slot, "failed to deserialize prompt cache tokens in '%s': %s\n", filepath.c_str(), err.what());
+                continue;
+            }
+            if (restored.empty() || restored.size() > (size_t) slot.n_ctx || !restored.validate(ctx_tgt)) {
+                SLT_WRN(slot, "skipping invalid prompt cache entry (tokens=%zu) in '%s'\n", restored.size(), filepath.c_str());
+                continue;
+            }
+
+            server_prompt_cache_state st;
+            st.prompt.tokens      = std::move(restored);
+            st.prompt.checkpoints = std::move(checkpoints);
+            st.data.main          = std::move(data_main);
+            st.data.drft          = std::move(data_drft);
+
+            if (prompt_cache->limit_size > 0 && st.size() > prompt_cache->limit_size) {
+                SLT_WRN(slot, "skipping prompt cache entry (%.3f MiB > cache limit)\n", st.size() / (1024.0 * 1024.0));
+                continue;
+            }
+            loaded.push_back(std::move(st));
+        }
+
+        for (auto & st : loaded) {
+            bool duplicate = false;
+            for (auto it = prompt_cache->states.begin(); it != prompt_cache->states.end();) {
+                const int lcp = it->prompt.tokens.get_common_prefix(st.prompt.tokens);
+                if (lcp == (int) st.prompt.tokens.size() && are_lora_equal(it->prompt.lora, st.prompt.lora)) {
+                    duplicate = true;
+                    break;
+                }
+                if (lcp == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, st.prompt.lora)) {
+                    it = prompt_cache->states.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (!duplicate) {
+                prompt_cache->states.push_back(std::move(st));
+                n_restored++;
+            }
+        }
+        prompt_cache->update();
+        SLT_INF(slot, "restored %zu prompt cache entry(ies) (%.3f MiB) from '%s'\n",
+                n_restored, (float) n_read / 1024 / 1024, filepath.c_str());
+        return n_read;
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
@@ -3531,17 +3829,38 @@ private:
                         break;
                     }
 
+                    size_t nwrite_hot = 0;
+                    bool   saved_hot  = false;
+                    if (!save_slot_hot_cache(filepath, *slot, nwrite_hot, saved_hot)) {
+                        send_error(task, "Unable to save slot: incomplete hot-expert counts", ERROR_TYPE_SERVER);
+                        break;
+                    }
+
+                    size_t nwrite_pcache = 0;
+                    size_t n_pcache_saved = 0;
+                    if (task.slot_action.save_prompt_cache) {
+                        if (!save_slot_prompt_cache(filepath, *slot,
+                                task.slot_action.prompt_cache_max_entries,
+                                task.slot_action.prompt_cache_max_mib,
+                                nwrite_pcache, n_pcache_saved)) {
+                            send_error(task, "Unable to save slot: incomplete prompt cache", ERROR_TYPE_SERVER);
+                            break;
+                        }
+                    }
+
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
 
                     auto res = std::make_unique<server_task_result_slot_save_load>();
-                    res->id       = task.id;
-                    res->id_slot  = id_slot;
-                    res->filename = filename;
-                    res->is_save  = true;
-                    res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
-                    res->t_ms     = t_save_ms;
+                    res->id             = task.id;
+                    res->id_slot        = id_slot;
+                    res->filename       = filename;
+                    res->is_save        = true;
+                    res->n_tokens       = slot->prompt.tokens.size();
+                    res->n_bytes        = nwrite + nwrite_ckpt + nwrite_dft + nwrite_hot + nwrite_pcache;
+                    res->t_ms           = t_save_ms;
+                    res->n_prompt_cache = n_pcache_saved;
+                    res->has_hot_cache  = saved_hot;
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SLOT_RESTORE:
@@ -3597,20 +3916,31 @@ private:
                     }
 
                     // nread is the end offset of the llama state payload within the file
-                    const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
-                    const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+                    size_t off = nread;
+                    const size_t nread_ckpt = load_slot_checkpoints(filepath, off, *slot);
+                    off += nread_ckpt;
+                    const size_t nread_dft  = load_slot_draft(filepath, off, *slot);
+                    off += nread_dft;
+                    bool restored_hot = false;
+                    const size_t nread_hot  = load_slot_hot_cache(filepath, off, *slot, restored_hot);
+                    off += nread_hot;
+                    size_t n_pcache_restored = 0;
+                    const size_t nread_pcache = load_slot_prompt_cache(filepath, off, *slot, n_pcache_restored);
+                    off += nread_pcache;
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
 
                     auto res = std::make_unique<server_task_result_slot_save_load>();
-                    res->id       = task.id;
-                    res->id_slot  = id_slot;
-                    res->filename = filename;
-                    res->is_save  = false;
-                    res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nread + nread_ckpt + nread_dft;
-                    res->t_ms     = t_restore_ms;
+                    res->id             = task.id;
+                    res->id_slot        = id_slot;
+                    res->filename       = filename;
+                    res->is_save        = false;
+                    res->n_tokens       = slot->prompt.tokens.size();
+                    res->n_bytes        = off;
+                    res->t_ms           = t_restore_ms;
+                    res->n_prompt_cache = n_pcache_restored;
+                    res->has_hot_cache  = restored_hot;
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SLOT_ERASE:
@@ -7064,9 +7394,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const ser
     {
         server_task task(SERVER_TASK_TYPE_SLOT_SAVE);
         task.id = rd.get_new_id();
-        task.slot_action.id_slot  = id_slot;
-        task.slot_action.filename = filename;
-        task.slot_action.filepath = filepath;
+        task.slot_action.id_slot                  = id_slot;
+        task.slot_action.filename                 = filename;
+        task.slot_action.filepath                 = filepath;
+        task.slot_action.save_prompt_cache        = json_value(request_data, "save_prompt_cache", false);
+        task.slot_action.prompt_cache_max_entries = (size_t) std::max<int64_t>(0, json_value(request_data, "prompt_cache_max_entries", (int64_t) 4));
+        task.slot_action.prompt_cache_max_mib     = (size_t) std::max<int64_t>(0, json_value(request_data, "prompt_cache_max_mib",     (int64_t) 6144));
         rd.post_task(std::move(task));
     }
 

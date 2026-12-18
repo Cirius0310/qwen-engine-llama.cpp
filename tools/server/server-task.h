@@ -198,6 +198,9 @@ struct server_task {
         int id_slot;
         std::string filename;
         std::string filepath;
+        bool   save_prompt_cache        = false;
+        size_t prompt_cache_max_entries = 4;
+        size_t prompt_cache_max_mib     = 6144;
     };
     slot_action slot_action;
 
@@ -651,6 +654,8 @@ struct server_task_result_slot_save_load : server_task_result {
     size_t n_tokens;
     size_t n_bytes;
     double t_ms;
+    size_t n_prompt_cache = 0;
+    bool   has_hot_cache  = false;
 
     virtual json to_json() override;
 };
