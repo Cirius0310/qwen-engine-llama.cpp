@@ -1,5 +1,6 @@
 #include "convert.cuh"
 #include "dequantize.cuh"
+#include "kv-tier.cuh"
 
 #include <cstdint>
 
@@ -325,6 +326,153 @@ static void dequantize_block_q8_0_f16_rows_compact_cuda(const void * vx, half * 
     } else {
         const bool need_check = true;
         dequantize_block_q8_0_f16<need_check, true, true><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, ne00, rows, n_rows);
+    }
+}
+
+// Vectorized 128-bit warp-per-row Q8_0 -> F16 dequantizer for host-tiered KV caches.
+// Reads from Tier-0 GPU VRAM (`gpu_data`) when `gpu_tags[slot] == row`, else from Tier-1 zero-copy host memory (`vx`)
+// via coalesced uint4 loads (~11.4-12.0 GiB/s on PCIe 3.0 x16).
+template <bool has_rows, bool compact>
+static __global__ void dequantize_block_q8_0_f16_tiered_vec(
+        const void * __restrict__ vx,
+        const void * __restrict__ gpu_data,
+        const int32_t * __restrict__ gpu_tags,
+        const uint32_t w_prefix,
+        const uint32_t w_ring,
+        half * __restrict__ y,
+        const int64_t ne00,
+        const int64_t ne01,
+        const int32_t * __restrict__ rows,
+        const int64_t n_rows) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL && !defined(GGML_USE_HIP)
+    constexpr int WARPS_PER_BLOCK = 4;
+    const int warp_id = threadIdx.x / 32;
+    const int lane    = threadIdx.x % 32;
+    const int64_t idx = int64_t(blockIdx.x) * WARPS_PER_BLOCK + warp_id;
+
+    int64_t i01;
+    int64_t out_row;
+    if constexpr (!has_rows) {
+        if (idx >= ne01) {
+            return;
+        }
+        i01     = idx;
+        out_row = idx;
+    } else if constexpr (compact) {
+        if (idx >= n_rows) {
+            return;
+        }
+        i01     = rows[idx];
+        out_row = idx;
+    } else {
+        if (idx >= n_rows + 1) {
+            return;
+        }
+        i01     = idx < n_rows ? rows[idx] : 0;
+        out_row = i01;
+    }
+
+    half2 * y2 = (half2 *) (y + out_row * ne00);
+    if (i01 < 0) {
+        if constexpr (compact) {
+            const int n_h2 = (int) (ne00 / 2);
+            for (int j = lane; j < n_h2; j += 32) {
+                y2[j] = make_half2(0.0f, 0.0f);
+            }
+        }
+        return;
+    }
+
+    const int64_t row_bytes = (ne00 / QK8_0) * sizeof(block_q8_0);
+    const char * row_src = nullptr;
+    if (gpu_data != nullptr && gpu_tags != nullptr) {
+        uint32_t slot = UINT32_MAX;
+        if ((uint64_t) i01 < w_prefix) {
+            slot = (uint32_t) i01;
+        } else if (w_ring > 0) {
+            slot = w_prefix + (uint32_t) (((uint64_t) i01 - w_prefix) % w_ring);
+        }
+        if (slot != UINT32_MAX && gpu_tags[slot] == (int32_t) i01) {
+            row_src = (const char *) gpu_data + (int64_t) slot * row_bytes;
+        }
+    }
+    if (row_src == nullptr) {
+        row_src = (const char *) vx + i01 * row_bytes;
+    }
+
+    extern __shared__ uint4 s_all[];
+    const int n_u4 = (int) (row_bytes / 16);
+    uint4 * s_row  = s_all + warp_id * n_u4;
+    const uint4 * src_u4 = (const uint4 *) row_src;
+    for (int j = lane; j < n_u4; j += 32) {
+        s_row[j] = src_u4[j];
+    }
+    __syncwarp();
+
+    const char * sb = (const char *) s_row;
+    for (int iy = 0; iy < ne00; iy += 64) {
+        const int elem = iy + 2 * lane;
+        if (elem < ne00) {
+            const int ib  = elem / QK8_0;
+            const int iqs = (elem % QK8_0) / 2;
+            const half * b0 = (const half *) (sb + ib * sizeof(block_q8_0));
+            const half d    = *b0;
+            const char2 qs  = ((const char2 *) (b0 + 1))[iqs];
+            y2[elem / 2]    = __hmul2(make_half2(qs.x, qs.y), __half2half2(d));
+        }
+    }
+#else
+    GGML_UNUSED_VARS(vx, gpu_data, gpu_tags, w_prefix, w_ring, y, ne00, ne01, rows, n_rows);
+    NO_DEVICE_CODE;
+#endif
+}
+
+void ggml_cuda_dequantize_q8_0_f16_tiered(
+        const void * vx,
+        half * y,
+        const int64_t ne00,
+        const int64_t ne01,
+        const int32_t * rows,
+        const int64_t n_rows,
+        const bool compact,
+        const ggml_cuda_kv_tier * tier,
+        cudaStream_t stream) {
+    if (ne00 <= 0 || ne01 <= 0 || (rows != nullptr && n_rows <= 0)) {
+        return;
+    }
+#if !defined(GGML_USE_HIP)
+    const size_t row_bytes = (size_t) (ne00 / QK8_0) * sizeof(block_q8_0);
+    const void * gpu_data = tier ? tier->gpu_data : nullptr;
+    const int32_t * gpu_tags = tier ? tier->gpu_tags : nullptr;
+    const uint32_t w_prefix = tier ? tier->w_prefix : 0;
+    const uint32_t w_ring   = tier ? tier->w_ring   : 0;
+    if ((ne00 % QK8_0) == 0 && ne00 <= 2048 && (row_bytes % 16) == 0 &&
+            ((uintptr_t) vx % 16) == 0 && (gpu_data == nullptr || ((uintptr_t) gpu_data % 16) == 0)) {
+        constexpr int WARPS_PER_BLOCK = 4;
+        const size_t smem = WARPS_PER_BLOCK * row_bytes;
+        if (rows != nullptr && compact) {
+            const int blocks = (int) ((n_rows + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK);
+            dequantize_block_q8_0_f16_tiered_vec<true, true><<<blocks, WARPS_PER_BLOCK * 32, smem, stream>>>(
+                vx, gpu_data, gpu_tags, w_prefix, w_ring, y, ne00, ne01, rows, n_rows);
+        } else if (rows != nullptr && (n_rows + 1) < ne01) {
+            const int blocks = (int) ((n_rows + 1 + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK);
+            dequantize_block_q8_0_f16_tiered_vec<true, false><<<blocks, WARPS_PER_BLOCK * 32, smem, stream>>>(
+                vx, gpu_data, gpu_tags, w_prefix, w_ring, y, ne00, ne01, rows, n_rows);
+        } else {
+            const int blocks = (int) ((ne01 + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK);
+            dequantize_block_q8_0_f16_tiered_vec<false, false><<<blocks, WARPS_PER_BLOCK * 32, smem, stream>>>(
+                vx, gpu_data, gpu_tags, w_prefix, w_ring, y, ne00, ne01, nullptr, 0);
+        }
+        return;
+    }
+#endif
+    // Fallback to standard dequantization directly from authoritative mapped host pointer
+    if (rows != nullptr && compact) {
+        dequantize_block_q8_0_f16_rows_compact_cuda(vx, y, ne00, ne01, rows, n_rows, stream);
+    } else if (rows != nullptr) {
+        dequantize_block_q8_0_f16_rows_cuda(vx, y, ne00, ne01, rows, n_rows, stream);
+    } else {
+        dequantize_block_q8_0_f16_cuda(vx, y, ne00 * ne01, stream);
     }
 }
 

@@ -1707,7 +1707,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
             if (!weight || weight->idx != idx || own.count(weight)) {
                 continue;
             }
-            other.push_back({ weight->offs, weight->offs + ggml_nbytes(tensor) });
+            other.push_back({ weight->offs, weight->offs + ggml_nbytes(weight->tensor) });
         }
     }
 
@@ -1879,6 +1879,12 @@ bool llama_model_loader::load_all_data(
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
             // this can happen with split experts models
+            continue;
+        }
+
+        if (cur->type == GGML_TYPE_BF16_Z12 && weight->tensor->type == GGML_TYPE_BF16) {
+            // compressed and uploaded directly by llama_model_base::load_tensors_bf16_z12()
+            size_done += ggml_nbytes(weight->tensor);
             continue;
         }
 

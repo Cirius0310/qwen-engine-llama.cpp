@@ -1479,6 +1479,12 @@ private:
             }
         }
 
+        // save user fit margin before mmproj adds its worst-case budget (used later to hand surplus VRAM to hot cache)
+        static std::vector<size_t> fit_target_base;
+        if (!is_resume) {
+            fit_target_base = params_base.fit_params_target;
+        }
+
         // optionally fit mmproj memory usage
         // on resume params_base already holds the margin from the first load
         if (has_mmproj && params_base.fit_params && !is_resume) {
@@ -1631,9 +1637,6 @@ private:
                 }
             }
             mmproj_vram_freed -= std::min(mmproj_vram_freed, lent_to_fit);
-            if (mmproj_vram_freed > 0 && !llama_hot_cache_extend(ctx_tgt, mmproj_vram_freed)) {
-                SRV_WRN("%s\n", "the VRAM of the projector weights is not used");
-            }
 
             init_opt.video_params.fps_target = params_base.video_fps;
             init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
@@ -1753,6 +1756,46 @@ private:
             spec_init.reset();
             ctx_dft   = nullptr;
             model_dft = nullptr;
+        }
+
+        // Now that target, MTP/spec, and mmproj are all allocated on GPU, hand any surplus VRAM above the
+        // user's -fitt margin (including host-tiered KV / compressed dense savings and host-side mmproj) to
+        // the hot expert cache as one permanent group::OWN buffer.
+        if (llama_hot_cache_extend(ctx_tgt, 0)) {
+            const char * env_surplus = getenv("LLAMA_HOT_EXTEND_SURPLUS");
+            const bool extend_surplus = env_surplus == nullptr || atoi(env_surplus) != 0;
+            size_t extend_bytes = mmproj_vram_freed;
+            if (extend_surplus && params_base.fit_params && llama_model_n_devices(model_tgt) == 1) {
+                ggml_backend_dev_t dev = llama_model_get_device(model_tgt, 0);
+                if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    size_t free_vram = 0, total_vram = 0;
+                    ggml_backend_dev_memory(dev, &free_vram, &total_vram);
+                    size_t reserve = 1152ULL * 1024 * 1024;
+                    for (size_t i = 0; i < ggml_backend_dev_count() && i < fit_target_base.size(); ++i) {
+                        if (ggml_backend_dev_get(i) == dev) {
+                            // Keep at least 1152 MiB headroom (or -fitt if larger) for dynamic ctx.pool() growth
+                            // (fattn F16 workspace at 262K, BF16_Z12 dequant buffer, mtmd image encoding, CUDA graphs).
+                            reserve = std::max<size_t>(fit_target_base[i], 1152ULL * 1024 * 1024);
+                            break;
+                        }
+                    }
+                    if (const char * env_margin = getenv("LLAMA_HOT_EXTEND_MARGIN_MIB"); env_margin != nullptr && *env_margin) {
+                        const long long m = atoll(env_margin);
+                        if (m >= 0) {
+                            reserve = (size_t) m * 1024ULL * 1024ULL;
+                        }
+                    }
+                    const size_t surplus = free_vram > reserve ? free_vram - reserve : 0;
+                    if (surplus > extend_bytes) {
+                        SRV_INF("[hot] claiming %.2f MiB of surplus VRAM (%.2f MiB free, keeping %.2f MiB margin)\n",
+                            surplus / (1024.0 * 1024.0), free_vram / (1024.0 * 1024.0), reserve / (1024.0 * 1024.0));
+                        extend_bytes = surplus;
+                    }
+                }
+            }
+            if (extend_bytes > 0 && !llama_hot_cache_extend(ctx_tgt, extend_bytes)) {
+                SRV_WRN("%s\n", "failed to extend hot expert cache with surplus VRAM");
+            }
         }
 
         {

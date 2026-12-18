@@ -1143,20 +1143,30 @@ bool llama_context::hot_kv_register(const std::vector<llama_kv_cache *> & kvs) {
     if (kvs.empty()) {
         return false;
     }
+    std::vector<llama_kv_cache *> lendable;
+    lendable.reserve(kvs.size());
+    for (llama_kv_cache * kv : kvs) {
+        if (kv != nullptr && kv->has_lend_chunks()) {
+            lendable.push_back(kv);
+        }
+    }
+    if (lendable.empty()) {
+        return false;
+    }
     uint32_t size = 0;
     for (const llama_kv_cache * kv : hot_kv_srcs) {
         if (kv != nullptr) {
             size = kv->get_size();
         }
     }
-    for (const llama_kv_cache * kv : kvs) {
+    for (const llama_kv_cache * kv : lendable) {
         if (size != 0 && kv->get_size() != size) {
             LLAMA_LOG_WARN("%s: a K/V cache of %u cells, not %u: not lent\n", __func__, kv->get_size(), size);
             return false;
         }
         size = kv->get_size();
     }
-    for (llama_kv_cache * kv : kvs) {
+    for (llama_kv_cache * kv : lendable) {
         hot_kv_srcs.push_back(kv);
         hot_kv_needs.push_back(kv->used_cells());
     }
@@ -2239,7 +2249,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
             // if the previous graph overlapped the lent compute buffer tail, a smaller graph with the same
             // topology would reuse the large layout's high offsets in ggml_gallocr; re-pack tightly first
-            if (!hot_repacked && hot_prev_overlapped && ubatch.n_tokens <= (hot_compute_lent ? 4u : 16u)) {
+            if (!hot_repacked && hot_prev_overlapped && ubatch.n_tokens <= (hot_compute_lent ? 4u : 256u)) {
                 if (!ggml_backend_sched_reserve(sched.get(), gf)) {
                     LLAMA_LOG_ERROR("%s: failed to repack graph\n", __func__);
                     ret = GGML_STATUS_ALLOC_FAILED;
@@ -2347,9 +2357,9 @@ public:
     };
 
     lm_stager(ggml_backend_t gpu, ggml_backend_t copy, ggml_backend_event_t ev_free[2], ggml_backend_buffer_t buf,
-              const size_t slot_off[2], std::vector<std::vector<layer_tensor>> layers)
+              const size_t slot_off[2], std::vector<std::vector<layer_tensor>> layers, llama_moe_cache * hot = nullptr)
         : gpu(gpu), copy(copy), ev_free{ ev_free[0], ev_free[1] }, buf(buf), slot_off{ slot_off[0], slot_off[1] },
-          layers(std::move(layers)) {
+          layers(std::move(layers)), hot(hot) {
         worker = std::thread([this] { run(); });
     }
 
@@ -2414,8 +2424,12 @@ private:
                 ggml_tensor dst = *lt.t;
                 dst.data   = base + lt.off;
                 dst.buffer = buf;
-                ggml_backend_tensor_set_async(copy, &dst, lt.src, 0, ggml_nbytes(lt.t));
-                n_bytes += ggml_nbytes(lt.t);
+                if (hot != nullptr) {
+                    n_bytes += hot->stage_tensor(copy, lt.t, &dst, lt.src);
+                } else {
+                    ggml_backend_tensor_set_async(copy, &dst, lt.src, 0, ggml_nbytes(lt.t));
+                    n_bytes += ggml_nbytes(lt.t);
+                }
             }
             ggml_backend_synchronize(copy);
 
@@ -2446,6 +2460,7 @@ private:
     size_t                slot_off[2];
 
     std::vector<std::vector<layer_tensor>> layers;
+    llama_moe_cache *                      hot = nullptr;
     std::vector<lm_staged> staged;
 
     std::mutex              mtx;
@@ -2827,7 +2842,7 @@ bool llama_context::decode_layer_major(
     };
     auto stager_begin = [&]() {
         stager_end();
-        stager = std::make_unique<lm_stager>(gpu, lm_copy.get(), ev_free, model.lm_buf.get(), lm_slot_off, stage_layers);
+        stager = std::make_unique<lm_stager>(gpu, lm_copy.get(), ev_free, model.lm_buf.get(), lm_slot_off, stage_layers, model.lm_hot);
     };
     std::vector<lm_ubatch_state> st;
     auto unstage = [&]() {
@@ -4767,7 +4782,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
             for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
                 const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
-                GGML_ASSERT(id >= 0 && id < n_expert);
+                if (id < 0) {
+                    continue;
+                }
+                GGML_ASSERT(id < n_expert);
                 st.used[id] = true;
             }
         }

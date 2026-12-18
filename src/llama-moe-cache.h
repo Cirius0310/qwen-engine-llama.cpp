@@ -117,6 +117,10 @@ public:
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);
 
+    // hot mode (layer-major staging): copy intact OWN cached experts of w via D2D on copy_backend and upload the rest
+    // via pinned double-buffered H2D; returns host bytes uploaded over PCIe
+    size_t stage_tensor(ggml_backend_t copy_backend, const ggml_tensor * w, ggml_tensor * dst, const void * host_src);
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
 private:

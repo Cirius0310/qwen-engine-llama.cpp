@@ -1173,6 +1173,14 @@ struct llama_model_base : public llama_model {
     // helper: requantize the BF16 routed experts of the MTP layers in host memory to Q8_0 (only drafts read them)
     void load_tensors_mtp_q8_0();
 
+    // helper: lossless exponent-palette compression for GPU dense 2D BF16 weights (QWEN4EXP)
+    struct bf16_z12_target {
+        ggml_tensor              * tensor;
+        ggml_backend_buffer_type_t buft;
+    };
+    std::vector<bf16_z12_target> prepare_tensors_bf16_z12(llama_model_loader & ml);
+    void load_tensors_bf16_z12(llama_model_loader & ml, const std::vector<bf16_z12_target> & targets);
+
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);
 

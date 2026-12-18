@@ -716,6 +716,7 @@ static void common_params_fit_impl(
     };
 
     int64_t global_surplus_cpu_moe = 0;
+    int64_t moe_weights_bytes = 0;
     if (hp_nex > 0) {
         const static std::string pattern_moe_all = "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps"; // matches all MoE tensors
         ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
@@ -731,6 +732,9 @@ static void common_params_fit_impl(
         for (size_t id = 0; id < nd; id++) {
             global_surplus_cpu_moe += dmds_cpu_moe[id].free;
             global_surplus_cpu_moe -= int64_t(dmds_cpu_moe[id].mb.total()) + margins[id];
+            if (dmds_full[id].mb.model > dmds_cpu_moe[id].mb.model) {
+                moe_weights_bytes += int64_t(dmds_full[id].mb.model - dmds_cpu_moe[id].mb.model);
+            }
         }
 
         // the dense weights first take the lendable part of the margins (the VRAM of the projector weights that stay
@@ -871,7 +875,17 @@ static void common_params_fit_impl(
             "%s:   - %s: %2" PRIu32 " layers, %6" PRId64 " MiB used, %6" PRId64 " MiB free\n",
             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, mem[id]/MiB, projected_margin/MiB);
     }
-    if (hp_nex == 0 || global_surplus_cpu_moe <= 0) {
+    const bool fit_prefer_hot = [] {
+        const char * e_hot = getenv("LLAMA_HOT_EXPERTS");
+        const char * e_fit = getenv("LLAMA_FIT_PREFER_HOT");
+        return (e_hot == nullptr || atoi(e_hot) != 0) && (e_fit == nullptr || atoi(e_fit) != 0);
+    }();
+    if (hp_nex == 0 || global_surplus_cpu_moe <= 0 ||
+            (nd == 1 && fit_prefer_hot && moe_weights_bytes > 2 * global_surplus_cpu_moe)) {
+        if (hp_nex > 0 && global_surplus_cpu_moe > 0 && nd == 1 && fit_prefer_hot && moe_weights_bytes > 2 * global_surplus_cpu_moe) {
+            LOG_INF("%s: keeping MoE experts host-side so hot expert cache can claim %" PRId64 " MiB of surplus VRAM\n",
+                __func__, global_surplus_cpu_moe/MiB);
+        }
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
         return;
     }

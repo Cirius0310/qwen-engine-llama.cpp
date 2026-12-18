@@ -259,8 +259,9 @@ extern "C" {
         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
-        GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        GGML_TYPE_F8_E4M3  = 43,
+        GGML_TYPE_BF16_Z12 = 44,
+        GGML_TYPE_COUNT    = 45,
     };
 
     // [TAG_GGML_PREC]
@@ -436,6 +437,7 @@ extern "C" {
         GGML_OP_SIGMOID_BACK,
 
         GGML_OP_PREFETCH,
+        GGML_OP_MOE_REDUCE,
 
         GGML_OP_COUNT,
     };
@@ -2720,6 +2722,14 @@ extern "C" {
             size_t                bytes_per_miss,
             int32_t               min_misses,
             int32_t               valid_limit);
+
+    // Weighted reduction over active expert slots (ids >= 0):
+    //   dst[i, t] = sum_{k: ids[k, t] >= 0} weights[0, k, t] * experts[i, k, t]
+    GGML_API struct ggml_tensor * ggml_moe_reduce(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * experts, // F32 [ne0, n_used, n_tokens]
+            struct ggml_tensor  * weights, // F32 [1,   n_used, n_tokens]
+            struct ggml_tensor  * ids);    // I32 [n_used, n_tokens]
 
     // loss function
 

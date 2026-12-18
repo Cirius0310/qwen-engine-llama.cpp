@@ -1848,9 +1848,26 @@ static void ggml_compute_forward_mul_mat_id(
             }
         }
 #else
+        const bool check_ids_slot = (ne11 == ids->ne[0] && ne12 == ids->ne[1]);
+        const bool check_ids_tok  = (ne11 == 1          && ne12 == ids->ne[1]);
         for (int64_t i13 = 0; i13 < ne13; ++i13) {
             for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                if (check_ids_tok) {
+                    bool any_active = false;
+                    for (int id = 0; id < n_ids; ++id) {
+                        if (*(const int32_t *) ((const char *) ids->data + i12*ids->nb[1] + id*ids->nb[0]) >= 0) {
+                            any_active = true;
+                            break;
+                        }
+                    }
+                    if (!any_active) {
+                        continue;
+                    }
+                }
                 for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                    if (check_ids_slot && *(const int32_t *) ((const char *) ids->data + i12*ids->nb[1] + i11*ids->nb[0]) < 0) {
+                        continue;
+                    }
                     size_t bs = ggml_blck_size(vec_dot_type);
                     int64_t ne10_block_start = (ith * ne10/bs) / nth;
                     int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
@@ -1879,12 +1896,24 @@ static void ggml_compute_forward_mul_mat_id(
                 assert(i02 == -1 || (i02 >= 0 && i02 < n_as));
 
                 if (i02 == -1) {
-                    memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
                     continue;
                 }
 
                 MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = (struct mmid_row_mapping) {id, iid1};
                 matrix_row_counts[i02] += 1;
+            }
+        }
+    }
+
+    // zero skipped (-1) output rows in parallel across all threads
+    {
+        const int64_t nr_ids = ids->ne[1] * n_ids;
+        for (int64_t ir = ith; ir < nr_ids; ir += nth) {
+            const int64_t iid1 = ir / n_ids;
+            const int     id   = (int) (ir % n_ids);
+            const int32_t i02  = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
+            if (i02 == -1) {
+                memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
             }
         }
     }
@@ -1901,14 +1930,22 @@ static void ggml_compute_forward_mul_mat_id(
         const char * wdata    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
         const int64_t n_pairs = ids->ne[0]*ids->ne[1];
+        int64_t n_active = 0;
+        for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+            n_active += matrix_row_counts[cur_a];
+        }
+        if (n_active == 0) {
+            return;
+        }
         const int     nb      = (int) (ne10/QK8_0);
-        int8_t * gemm_q = (int8_t *) gemm_b;                 // mode 1: [n_pairs][nb*32] values
-        float  * gemm_d = (float *) (gemm_b + n_pairs*nb*32); //         [n_pairs][nb] scales
+        int8_t * gemm_q = (int8_t *) gemm_b;                  // mode 1: [n_active][nb*32] values
+        float  * gemm_d = (float *) (gemm_b + n_active*nb*32); //         [n_active][nb] scales
+        GGML_UNUSED(n_pairs);
 
-        // gather: the pairs of each expert, in the order of matrix_rows, each thread a share
+        // gather: the active pairs of each expert, in the order of matrix_rows, balanced across threads
         {
-            const int64_t p0 = n_pairs*ith/nth;
-            const int64_t p1 = n_pairs*(ith + 1)/nth;
+            const int64_t p0 = n_active*ith/nth;
+            const int64_t p1 = n_active*(ith + 1)/nth;
             int64_t off = 0;
             for (int cur_a = 0; cur_a < n_as && off < p1; ++cur_a) {
                 const int64_t cne1 = matrix_row_counts[cur_a];
@@ -1983,8 +2020,8 @@ static void ggml_compute_forward_mul_mat_id(
 
         // scatter the outputs to dst
         {
-            const int64_t p0 = n_pairs*ith/nth;
-            const int64_t p1 = n_pairs*(ith + 1)/nth;
+            const int64_t p0 = n_active*ith/nth;
+            const int64_t p1 = n_active*(ith + 1)/nth;
             int64_t off = 0;
             for (int cur_a = 0; cur_a < n_as && off < p1; ++cur_a) {
                 const int64_t cne1 = matrix_row_counts[cur_a];
@@ -2070,6 +2107,83 @@ static void ggml_compute_forward_mul_mat_id(
 }
 
 /////////////////////////////////
+
+static void ggml_compute_forward_moe_reduce(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * dst) {
+    const struct ggml_tensor * experts = dst->src[0];
+    const struct ggml_tensor * weights = dst->src[1];
+    const struct ggml_tensor * ids     = dst->src[2];
+
+    const int64_t ne0      = dst->ne[0];
+    const int64_t n_used   = experts->ne[1];
+    const int64_t n_tokens = dst->ne[1];
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const char * exp_d = (const char *) experts->data;
+    const char * wgt_d = (const char *) weights->data;
+    const char * ids_d = (const char *) ids->data;
+    char       * dst_d = (char *)       dst->data;
+
+    const size_t enb1 = experts->nb[1];
+    const size_t enb2 = experts->nb[2];
+    const size_t wnb1 = weights->nb[1];
+    const size_t wnb2 = weights->nb[2];
+    const size_t inb0 = ids->nb[0];
+    const size_t inb1 = ids->nb[1];
+    const size_t dnb1 = dst->nb[1];
+
+    const bool split_tokens = n_tokens >= (int64_t) nth * 2;
+    const int64_t t0 = split_tokens ? (n_tokens * ith) / nth : 0;
+    const int64_t t1 = split_tokens ? (n_tokens * (ith + 1)) / nth : n_tokens;
+    const int64_t i0_start = split_tokens ? 0   : ((ne0 / 8) * ith / nth) * 8;
+    const int64_t i0_end   = split_tokens ? ne0 : (ith + 1 == nth ? ne0 : ((ne0 / 8) * (ith + 1) / nth) * 8);
+    const int64_t ni = i0_end - i0_start;
+    if (ni <= 0 || t0 >= t1) {
+        return;
+    }
+
+    for (int64_t t = t0; t < t1; ++t) {
+        float * out = (float *) (dst_d + t * dnb1) + i0_start;
+        bool first = true;
+        for (int64_t k = 0; k < n_used; ++k) {
+            const int32_t id = *(const int32_t *) (ids_d + t * inb1 + k * inb0);
+            if (id < 0) {
+                continue;
+            }
+            const float w = *(const float *) (wgt_d + t * wnb2 + k * wnb1);
+            const float * src = (const float *) (exp_d + t * enb2 + k * enb1) + i0_start;
+            int64_t i = 0;
+            if (first) {
+#if defined(__AVX2__)
+                const __m256 vw = _mm256_set1_ps(w);
+                for (; i + 8 <= ni; i += 8) {
+                    _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_loadu_ps(src + i), vw));
+                }
+#endif
+                for (; i < ni; ++i) {
+                    out[i] = src[i] * w;
+                }
+                first = false;
+            } else {
+#if defined(__AVX2__) && defined(__FMA__)
+                const __m256 vw = _mm256_set1_ps(w);
+                for (; i + 8 <= ni; i += 8) {
+                    _mm256_storeu_ps(out + i, _mm256_fmadd_ps(_mm256_loadu_ps(src + i), vw, _mm256_loadu_ps(out + i)));
+                }
+#endif
+                for (; i < ni; ++i) {
+                    out[i] += src[i] * w;
+                }
+            }
+        }
+        if (first) {
+            memset(out, 0, (size_t) ni * sizeof(float));
+        }
+    }
+}
 
 static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
     GGML_ASSERT(params);
@@ -2365,6 +2479,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 // nothing to do: host memory has no cache to fill ahead
             } break;
+        case GGML_OP_MOE_REDUCE:
+            {
+                ggml_compute_forward_moe_reduce(params, tensor);
+            } break;
         case GGML_OP_FLASH_ATTN_EXT:
             {
                 ggml_compute_forward_flash_attn_ext(params, tensor);
@@ -2631,6 +2749,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
         case GGML_OP_TOP_K_MASK:
+        case GGML_OP_MOE_REDUCE:
             {
                 n_tasks = n_threads;
             } break;

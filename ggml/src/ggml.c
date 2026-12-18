@@ -6,6 +6,7 @@
 #include "ggml-impl.h"
 #include "ggml-threading.h"
 #include "ggml-cpu.h"
+#include "ggml-bf16-z12.h"
 #include "ggml.h"
 
 // FIXME: required here for quantization functions
@@ -782,6 +783,12 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_f8_e4m3,
         .from_float_ref           = (ggml_from_float_t) quantize_row_f8_e4m3_ref,
     },
+    [GGML_TYPE_BF16_Z12] = {
+        .type_name                = "bf16_z12",
+        .blck_size                = QK_BF16_Z12,
+        .type_size                = sizeof(block_bf16_z12),
+        .is_quantized             = true,
+    },
     [GGML_TYPE_Q2_K] = {
         .type_name                = "q2_K",
         .blck_size                = QK_K,
@@ -1120,9 +1127,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 
     "PREFETCH",
+    "MOE_REDUCE",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1239,9 +1247,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 
     "prefetch(x)",
+    "moe_reduce(x, w, ids)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6459,6 +6468,29 @@ struct ggml_tensor * ggml_prefetch(
         struct ggml_tensor  * b,
         size_t                n_bytes) {
     return ggml_prefetch_if(ctx, a, b, n_bytes, NULL, 0, 0, 0, 0);
+}
+
+// ggml_moe_reduce
+
+struct ggml_tensor * ggml_moe_reduce(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * experts,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * ids) {
+    GGML_ASSERT(experts->type == GGML_TYPE_F32);
+    GGML_ASSERT(weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(ids->type     == GGML_TYPE_I32);
+    GGML_ASSERT(experts->ne[1] == weights->ne[1] && experts->ne[1] == ids->ne[0]);
+    GGML_ASSERT(experts->ne[2] == weights->ne[2] && experts->ne[2] == ids->ne[1]);
+    GGML_ASSERT(weights->ne[0] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, experts->ne[0], experts->ne[2]);
+    result->op     = GGML_OP_MOE_REDUCE;
+    result->src[0] = experts;
+    result->src[1] = weights;
+    result->src[2] = ids;
+
+    return result;
 }
 
 // ggml_cross_entropy_loss

@@ -4,6 +4,7 @@
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
+#include "ggml-cuda-kv-tier.h"
 
 #include <functional>
 #include <unordered_map>
@@ -148,6 +149,7 @@ public:
 
     // the chunks whose rows all are of cell min_cell or later
     void get_lend_chunks(uint32_t min_cell, std::vector<lend_chunk> & res) const;
+    bool has_lend_chunks() const { return !lend_bufs.empty(); }
 
     // hook(n) runs before the cache reads or writes the memory of cell n - 1 or an earlier one (n = get_size(): all)
     void set_lend_hook(std::function<void(uint32_t)> hook) { lend_hook = std::move(hook); }
@@ -357,6 +359,30 @@ private:
 
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
+
+    // host-tiered KV cache state (declared before ctxs_bufs so `entries` outlive tensors)
+    struct host_tier_state {
+        bool active = false;
+        uint32_t w_prefix = 0;
+        uint32_t w_ring   = 0;
+        uint32_t gpu_rows = 0;
+        uint32_t pending_warm_cells = 0;
+        ggml_backend_buffer_type_t host_buft = nullptr;
+        ggml_backend_buffer_type_t gpu_buft  = nullptr;
+        size_t host_bytes = 0;
+        size_t gpu_bytes  = 0;
+        ggml_context_ptr        gpu_data_ctx;
+        ggml_backend_buffer_ptr gpu_data_buf;
+        ggml_context_ptr        gpu_tags_ctx;
+        ggml_backend_buffer_ptr gpu_tags_buf;
+        std::vector<ggml_tensor *>     gpu_data_tensors;
+        std::vector<ggml_tensor *>     gpu_tags_tensors;
+        std::vector<ggml_tensor *>     host_tensors;
+        std::vector<ggml_cuda_kv_tier> entries;
+    } host_tier;
+
+    void host_tier_invalidate();
+    void host_tier_warm_contiguous(uint32_t n_cells);
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;

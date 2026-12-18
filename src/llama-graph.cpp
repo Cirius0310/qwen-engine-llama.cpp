@@ -1995,6 +1995,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
 
+    if (slots != nullptr && !cached && backend_cpu != nullptr) {
+        ggml_backend_sched_set_tensor_backend(sched, res, backend_cpu);
+    }
+
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
     }
@@ -2609,6 +2613,22 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(cur, "ffn_moe_weighted", il);
     }
 
+    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
+    static const bool split_reduce_env = [] {
+        const char * env = getenv("LLAMA_MOE_SPLIT_REDUCE");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    // when misses run on the CPU and no per-expert bias/norm sits before the router weights, reduce each branch
+    // independently and add their [n_embd, n_tokens] sums: shrinks the CPU->GPU upload by n_expert_used (8x)
+    // and overlaps the GPU weighted reduction with the CPU misses
+    const bool split_reduce = split_reduce_env &&
+        cache.cpu_ids != nullptr &&
+        down_exps_b == nullptr &&
+        post_exp_norm == nullptr &&
+        !weight_before_ffn &&
+        n_expert_used_il > 1 &&
+        backend_cpu != nullptr;
+
     // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached
     // ids are the selected experts, for the biases and scales
     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
@@ -2680,9 +2700,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
                 if (has_gate) {
                     cur = ggml_swiglu_split(ctx0, cur, up);
+                    if (mm_ids != nullptr && !cached && backend_cpu != nullptr) {
+                        ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
+                    }
                     cb(cur, "ffn_moe_swiglu", il);
                 } else {
                     cur = ggml_silu(ctx0, cur);
+                    if (mm_ids != nullptr && !cached && backend_cpu != nullptr) {
+                        ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
+                    }
                     cb(cur, "ffn_moe_silu", il);
                 } break;
             case LLM_FFN_SITU:
@@ -2757,6 +2783,30 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             experts = ggml_mul(ctx0, experts, amax_src1.scale_s);
         }
 
+        if (split_reduce) {
+            if (cached) {
+                experts = ggml_mul(ctx0, experts, weights);
+                cb(experts, "ffn_moe_weighted", il);
+                ggml_build_forward_expand(gf, experts);
+                ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
+                for (uint32_t i = 0; i < n_expert_used_il; ++i) {
+                    cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
+                    ggml_build_forward_expand(gf, cur_experts[i]);
+                }
+                ggml_tensor * reduced = cur_experts[0];
+                for (uint32_t i = 1; i < n_expert_used_il; ++i) {
+                    reduced = ggml_add(ctx0, reduced, cur_experts[i]);
+                    ggml_build_forward_expand(gf, reduced);
+                }
+                return reduced;
+            } else {
+                ggml_tensor * reduced = ggml_moe_reduce(ctx0, experts, weights, mm_ids);
+                ggml_backend_sched_set_tensor_backend(sched, reduced, backend_cpu);
+                cb(reduced, "ffn_moe_cpu_reduced", il);
+                return reduced;
+            }
+        }
+
         return experts;
     };
 
@@ -2767,62 +2817,66 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
                 }, &build_experts);
 
-    if (down_exps_b) {
-        experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
-        cb(experts, "ffn_moe_down_biased", il);
-    }
+    ggml_tensor * moe_out = nullptr;
+    if (split_reduce) {
+        moe_out = experts;
+    } else {
+        if (down_exps_b) {
+            experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
+            cb(experts, "ffn_moe_down_biased", il);
+        }
 
-    // an expert output can be scaled by a norm weight, then normalized, before the router weights apply
-    // ergo: each expert has its own norm weight [n_embd, n_expert], applied after the norm
-    if (post_exp_norm && arch != LLM_ARCH_ERGO) {
-        experts = ggml_mul(ctx0, experts, post_exp_norm);
-        experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
-        cb(experts, "ffn_moe_post_exp_norm", il);
-    } else if (post_exp_norm) {
-        GGML_ASSERT(post_exp_norm->ne[1] == n_expert);
-        ggml_tensor * ids = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
-        ids = ggml_reshape_1d(ctx0, ids, n_expert_used * n_tokens);
-        ggml_tensor * norm_w = ggml_get_rows(ctx0, post_exp_norm, ids); // [n_embd, n_expert_used * n_tokens]
-        norm_w = ggml_reshape_3d(ctx0, norm_w, experts->ne[0], n_expert_used, n_tokens);
-        experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
-        experts = ggml_mul(ctx0, experts, norm_w);
-        cb(experts, "ffn_moe_post_exp_norm", il);
-    }
+        // an expert output can be scaled by a norm weight, then normalized, before the router weights apply
+        // ergo: each expert has its own norm weight [n_embd, n_expert], applied after the norm
+        if (post_exp_norm && arch != LLM_ARCH_ERGO) {
+            experts = ggml_mul(ctx0, experts, post_exp_norm);
+            experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
+            cb(experts, "ffn_moe_post_exp_norm", il);
+        } else if (post_exp_norm) {
+            GGML_ASSERT(post_exp_norm->ne[1] == n_expert);
+            ggml_tensor * ids = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+            ids = ggml_reshape_1d(ctx0, ids, n_expert_used * n_tokens);
+            ggml_tensor * norm_w = ggml_get_rows(ctx0, post_exp_norm, ids); // [n_embd, n_expert_used * n_tokens]
+            norm_w = ggml_reshape_3d(ctx0, norm_w, experts->ne[0], n_expert_used, n_tokens);
+            experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
+            experts = ggml_mul(ctx0, experts, norm_w);
+            cb(experts, "ffn_moe_post_exp_norm", il);
+        }
 
-    if (!weight_before_ffn) {
-        experts = ggml_mul(ctx0, experts, weights);
-        cb(experts, "ffn_moe_weighted", il);
-    }
+        if (!weight_before_ffn) {
+            experts = ggml_mul(ctx0, experts, weights);
+            cb(experts, "ffn_moe_weighted", il);
+        }
 
-    ggml_build_forward_expand(gf, experts);
+        ggml_build_forward_expand(gf, experts);
 
-    ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
+        ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
 
-    assert(n_expert_used > 0);
+        assert(n_expert_used > 0);
 
-    // order the views before the adds
-    // Use per-layer n_expert_used to bound the graph even during warmup (avoids
-    // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
-    // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
-    for (uint32_t i = 0; i < n_expert_used_il; ++i) {
-        cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
+        // order the views before the adds
+        // Use per-layer n_expert_used to bound the graph even during warmup (avoids
+        // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
+        // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
+        for (uint32_t i = 0; i < n_expert_used_il; ++i) {
+            cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 
-        ggml_build_forward_expand(gf, cur_experts[i]);
-    }
+            ggml_build_forward_expand(gf, cur_experts[i]);
+        }
 
-    // aggregate experts
-    ggml_tensor * moe_out = cur_experts[0];
+        // aggregate experts
+        moe_out = cur_experts[0];
 
-    for (uint32_t i = 1; i < n_expert_used_il; ++i) {
-        moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
+        for (uint32_t i = 1; i < n_expert_used_il; ++i) {
+            moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
 
-        ggml_build_forward_expand(gf, moe_out);
-    }
+            ggml_build_forward_expand(gf, moe_out);
+        }
 
-    if (n_expert_used_il == 1) {
-        // avoid returning a non-contiguous tensor
-        moe_out = ggml_cont(ctx0, moe_out);
+        if (n_expert_used_il == 1) {
+            // avoid returning a non-contiguous tensor
+            moe_out = ggml_cont(ctx0, moe_out);
+        }
     }
 
     cb(moe_out, "ffn_moe_out", il);

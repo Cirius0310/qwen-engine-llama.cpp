@@ -2,6 +2,7 @@
 
 #include "common.cuh"
 #include "convert.cuh"
+#include "kv-tier.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
 #include "vecdotq.cuh"
@@ -1383,7 +1384,8 @@ void launch_fattn(
         GGML_ASSERT(mask != nullptr);
         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
         GGML_ASSERT(n_kv_max_query > 0);
-        n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
+        const int64_t q_in_group = std::min<int64_t>(Q->ne[1], (int64_t) ncols1);
+        n_kv_max = std::min<int64_t>(K->ne[1], q_in_group * n_kv_max_query);
 
         n_lists = size_t((Q->ne[1] + ncols1 - 1) / ncols1) * mask->ne[3];
 
@@ -1402,10 +1404,20 @@ void launch_fattn(
         GGML_ASSERT(f16_extra.K != 0);
         half * K_f16 = (half *) f16_extra.K;
         if (ggml_is_contiguously_allocated(K)) {
+            const ggml_cuda_kv_tier * K_tier = K->type == GGML_TYPE_Q8_0 && K->ne[3] == 1 && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
+                ggml_cuda_get_kv_tier(K) : nullptr;
             if (compact_rows > 0) {
-                const to_fp16_rows_cuda_t to_fp16_rows_compact = ggml_get_to_fp16_rows_compact_cuda(K->type);
-                GGML_ASSERT(to_fp16_rows_compact != nullptr && compact_rows == n_rows);
-                to_fp16_rows_compact(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, main_stream);
+                if (K_tier != nullptr) {
+                    GGML_ASSERT(compact_rows == n_rows);
+                    ggml_cuda_dequantize_q8_0_f16_tiered(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, true, K_tier, main_stream);
+                } else {
+                    const to_fp16_rows_cuda_t to_fp16_rows_compact = ggml_get_to_fp16_rows_compact_cuda(K->type);
+                    GGML_ASSERT(to_fp16_rows_compact != nullptr && compact_rows == n_rows);
+                    to_fp16_rows_compact(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, main_stream);
+                }
+            } else if (K_tier != nullptr) {
+                const bool use_rows = rows != nullptr && (kv_rows || K->ne[3] == 1);
+                ggml_cuda_dequantize_q8_0_f16_tiered(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], use_rows ? rows : nullptr, use_rows ? n_rows : 0, false, K_tier, main_stream);
             } else {
                 // the row lists index one K/V stream: with several streams (separate slots) convert all of it
                 const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || K->ne[3] == 1) && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
@@ -1449,10 +1461,20 @@ void launch_fattn(
             GGML_ASSERT(f16_extra.V != 0);
             half * V_f16 = (half *) f16_extra.V;
             if (ggml_is_contiguously_allocated(V)) {
+                const ggml_cuda_kv_tier * V_tier = V->type == GGML_TYPE_Q8_0 && V->ne[3] == 1 && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
+                    ggml_cuda_get_kv_tier(V) : nullptr;
                 if (compact_rows > 0) {
-                    const to_fp16_rows_cuda_t to_fp16_rows_compact = ggml_get_to_fp16_rows_compact_cuda(V->type);
-                    GGML_ASSERT(to_fp16_rows_compact != nullptr && compact_rows == n_rows);
-                    to_fp16_rows_compact(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], rows, n_rows, main_stream);
+                    if (V_tier != nullptr) {
+                        GGML_ASSERT(compact_rows == n_rows);
+                        ggml_cuda_dequantize_q8_0_f16_tiered(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], rows, n_rows, true, V_tier, main_stream);
+                    } else {
+                        const to_fp16_rows_cuda_t to_fp16_rows_compact = ggml_get_to_fp16_rows_compact_cuda(V->type);
+                        GGML_ASSERT(to_fp16_rows_compact != nullptr && compact_rows == n_rows);
+                        to_fp16_rows_compact(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], rows, n_rows, main_stream);
+                    }
+                } else if (V_tier != nullptr) {
+                    const bool use_rows = rows != nullptr && (kv_rows || V->ne[3] == 1);
+                    ggml_cuda_dequantize_q8_0_f16_tiered(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], use_rows ? rows : nullptr, use_rows ? n_rows : 0, false, V_tier, main_stream);
                 } else {
                     const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || V->ne[3] == 1) && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
                         ggml_get_to_fp16_rows_cuda(V->type) : nullptr;

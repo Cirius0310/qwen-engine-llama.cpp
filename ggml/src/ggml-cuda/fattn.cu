@@ -215,7 +215,8 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
 
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
-    const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
+    const int64_t q_in_group = ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : std::min<int64_t>(Q->ne[1], (int64_t) ncols1);
+    const int64_t n_gather   = q_in_group * (int64_t) n_kv_max;
 
     return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
@@ -232,7 +233,15 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
 #if !defined(GGML_USE_MUSA)
     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
         // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
+        // and for multi-query decode (e.g. MTP speculative) on host-tiered KV so shared spilled rows are read once over PCIe
         constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
+        const bool is_kv_tiered = ggml_cuda_get_kv_tier(dst->src[1]) != nullptr || ggml_cuda_get_kv_tier(dst->src[2]) != nullptr;
+        if constexpr (has_wide_sparse) {
+            if (is_kv_tiered && Q->ne[1] > 1 && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 64/ncols2, ncols2)) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 64/ncols2, ncols2, type_K, type_V>(ctx, dst);
+                return;
+            }
+        }
         if (!(has_wide_sparse && Q->ne[1] > 32/ncols2) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 1, ncols2, type_K, type_V>(ctx, dst);
             return;
@@ -765,6 +774,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
 
+    const bool is_kv_tiered = ggml_cuda_get_kv_tier(K) != nullptr || ggml_cuda_get_kv_tier(V) != nullptr;
+
     // without a bias only the MMA and vec kernels read K/V through kv_rows
     if (kv_rows) {
         if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
@@ -775,7 +786,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
         // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
         // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
-        const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
+        const bool vec_rows = !is_kv_tiered && n_kv % FATTN_KQ_STRIDE == 0 &&
             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
             Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
         if (vec_rows) {
@@ -786,7 +797,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
-    const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    // Host-tiered K/V caches always take the MMA path so K/V pass through the tiered Tier-0/Tier-1 F16 converter.
+    const bool can_use_vector_kernel = !is_kv_tiered && Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc)) {
@@ -931,7 +943,8 @@ int64_t ggml_cuda_flash_attn_ext_get_sparse_compact_rows(
     if (n_kv_max_query <= 0) {
         return 0;
     }
-    const int64_t n_kv_max   = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
+    const int64_t q_in_group = std::min<int64_t>(Q->ne[1], (int64_t) ncols1);
+    const int64_t n_kv_max   = std::min<int64_t>(K->ne[1], q_in_group * n_kv_max_query);
     const int64_t n_lists    = int64_t((Q->ne[1] + ncols1 - 1) / ncols1) * mask->ne[3];
     const int64_t n_rows     = n_kv_max * n_lists;
     const int64_t ne00       = K->ne[0]*K->ne[2];
@@ -991,7 +1004,11 @@ static int64_t ggml_cuda_flash_attn_ext_mma_f16_get_sparse_compact_rows(const in
 
     int ncols1 = 0;
     const bool has_wide_sparse = ncols2 > 0 && ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
-    if (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2) &&
+    const bool is_kv_tiered = ggml_cuda_get_kv_tier(dst->src[1]) != nullptr || ggml_cuda_get_kv_tier(dst->src[2]) != nullptr;
+    if (has_wide_sparse && is_kv_tiered && Q->ne[1] > 1 &&
+            ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 64/ncols2, ncols2)) {
+        ncols1 = 64/ncols2;
+    } else if (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2) &&
             !(has_wide_sparse && Q->ne[1] > 32/ncols2) &&
             ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
         ncols1 = 1;

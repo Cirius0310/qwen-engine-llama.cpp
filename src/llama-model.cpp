@@ -23,9 +23,11 @@
 #include "models/models.h"
 
 #include "ggml.h"
+#include "ggml-bf16-z12.h"
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
@@ -33,6 +35,7 @@
 #include <cstring>
 #include <cmath>
 #include <functional>
+#include <mutex>
 #include <thread>
 #include <map>
 #include <numeric>
@@ -40,6 +43,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
@@ -1485,6 +1489,9 @@ struct llama_model::impl {
     llama_mlocks mlock_bufs;
     llama_mlocks mlock_mmaps;
 
+    // lossless BF16_Z12 metadata (declared before ctxs_bufs so it outlives all model tensors)
+    std::vector<ggml_bf16_z12_meta> bf16_z12_metas;
+
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
@@ -2025,6 +2032,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
+    const auto bf16_z12_targets = prepare_tensors_bf16_z12(ml);
+
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
@@ -2161,6 +2170,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         return true;
     }
 
+    if (!bf16_z12_targets.empty()) {
+        load_tensors_bf16_z12(ml, bf16_z12_targets);
+    }
+
     // without mmap, load non-host buffers first: their tensors go through a staging buffer, which is cheapest while the fewest weights are resident
     if (!ml.use_mmap) {
         std::stable_partition(ctx_bufs.begin(), ctx_bufs.end(), [](const auto & x) {
@@ -2289,6 +2302,356 @@ void llama_model_base::load_tensors_mtp_q8_0() {
 
     LLAMA_LOG_INFO("%s: %zu MTP expert tensors BF16 -> Q8_0 (%.2f -> %.2f MiB, %s) in %.0f ms\n", __func__, tensors.size(),
         bytes_bf16/1024.0/1024.0, off/1024.0/1024.0, ggml_backend_buffer_name(buf), (ggml_time_us() - t0)/1000.0);
+}
+
+std::vector<llama_model_base::bf16_z12_target> llama_model_base::prepare_tensors_bf16_z12(llama_model_loader & ml) {
+    std::vector<bf16_z12_target> targets;
+
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_BF16_Z12");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!enabled || arch != LLM_ARCH_QWEN4EXP || ml.files.empty()) {
+        return targets;
+    }
+
+    // Explicit whitelist of pure MUL_MAT 2D dense weight tensors in qwen4exp
+    std::unordered_set<ggml_tensor *> allowed;
+    auto add_w = [&](ggml_tensor * t) {
+        if (t != nullptr) {
+            allowed.insert(t);
+        }
+    };
+    add_w(hc_head_down);
+    add_w(hc_head_up);
+    if (output != nullptr && output != tok_embd) {
+        add_w(output);
+    }
+    for (const auto & l : layers) {
+        add_w(l.wq);
+        add_w(l.wk);
+        add_w(l.wv);
+        add_w(l.wo);
+        add_w(l.wqkv);
+        add_w(l.wqkv_gate);
+        add_w(l.wqkv_z);
+        add_w(l.ssm_out);
+        add_w(l.ssm_beta);
+        add_w(l.ssm_alpha);
+        add_w(l.ssm_beta_alpha_cat);
+        add_w(l.hc_attn_up);
+        add_w(l.hc_attn_down);
+        add_w(l.hc_attn_inject);
+        add_w(l.hc_attn_down_inject);
+        add_w(l.hc_ffn_up);
+        add_w(l.hc_ffn_down);
+        add_w(l.hc_ffn_inject);
+        add_w(l.hc_ffn_down_inject);
+        add_w(l.index_q_proj);
+        add_w(l.index_k_proj);
+        add_w(l.ple_key);
+        add_w(l.ple_value);
+        add_w(l.ffn_gate_inp);
+        add_w(l.ffn_gate);
+        add_w(l.ffn_up);
+        add_w(l.ffn_down);
+        add_w(l.ffn_gate_shexp);
+        add_w(l.ffn_up_shexp);
+        add_w(l.ffn_down_shexp);
+        add_w(l.nextn.eh_proj);
+        add_w(l.nextn.hc_head_down);
+        add_w(l.nextn.hc_head_up);
+    }
+
+    for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
+        ggml_backend_buffer_type_t buft = ctx_key.buft;
+        if (ggml_backend_buft_is_host(buft)) {
+            continue;
+        }
+        const char * buft_name = ggml_backend_buft_name(buft);
+        if (buft_name == nullptr || strncmp(buft_name, "CUDA", 4) != 0) {
+            continue;
+        }
+
+        ggml_context * ctx = ctx_ptr.get();
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (!allowed.count(t)) {
+                continue;
+            }
+            if (t->type != GGML_TYPE_BF16 || t->view_src != nullptr) {
+                continue;
+            }
+            if (t->ne[0] % QK_BF16_Z12 != 0 || t->ne[0] > 65535 || t->ne[1] <= 1 || t->ne[2] != 1 || t->ne[3] != 1) {
+                continue;
+            }
+            if (ml.get_weight(t->name) == nullptr) {
+                continue;
+            }
+
+            // Mutate metadata before buffer allocation so both --fit (no_alloc) and real alloc reserve exact 0.75x VRAM
+            t->type  = GGML_TYPE_BF16_Z12;
+            t->nb[0] = ggml_type_size(GGML_TYPE_BF16_Z12);
+            t->nb[1] = ggml_row_size(GGML_TYPE_BF16_Z12, t->ne[0]);
+            t->nb[2] = t->nb[1] * t->ne[1];
+            t->nb[3] = t->nb[2] * t->ne[2];
+            targets.push_back({ t, buft });
+        }
+    }
+
+    return targets;
+}
+
+void llama_model_base::load_tensors_bf16_z12(
+        llama_model_loader & ml,
+        const std::vector<bf16_z12_target> & targets) {
+    if (targets.empty()) {
+        return;
+    }
+
+    const int64_t t0 = ggml_time_us();
+    const size_t  n_targets = targets.size();
+
+    struct compressed_meta {
+        uint8_t               pal[16] = {};
+        std::vector<uint32_t> row_esc_off;
+        std::vector<uint32_t> esc_entries;
+    };
+    std::vector<compressed_meta> res(n_targets);
+
+    // Sort largest-first for balanced work stealing across threads
+    std::vector<size_t> order(n_targets);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return ggml_nelements(targets[a].tensor) > ggml_nelements(targets[b].tensor);
+    });
+
+    const size_t n_threads = std::min<size_t>(n_targets,
+            std::max<size_t>(1, std::min<size_t>(12, std::thread::hardware_concurrency())));
+
+    std::atomic<size_t> next_work { 0 };
+    std::atomic<bool>   validation_failed { false };
+    std::string         failed_tensor;
+    std::mutex          file_mtx;
+    std::mutex          upload_mtx;
+    std::mutex          err_mtx;
+
+    auto worker = [&]() {
+        std::vector<uint8_t>  z12_buf;
+        std::vector<uint16_t> read_buf;
+
+        while (true) {
+            const size_t slot = next_work.fetch_add(1, std::memory_order_relaxed);
+            if (slot >= n_targets) {
+                break;
+            }
+            const size_t  idx = order[slot];
+            ggml_tensor * t   = targets[idx].tensor;
+            const auto  * w   = ml.get_weight(t->name);
+            GGML_ASSERT(w != nullptr && w->tensor->type == GGML_TYPE_BF16);
+
+            const int64_t ne0      = t->ne[0];
+            const int64_t ne1      = t->ne[1];
+            const int64_t n_blocks = ne0 / QK_BF16_Z12;
+            const size_t  n_elem   = (size_t) ne0 * (size_t) ne1;
+            const size_t  bf16_sz  = n_elem * sizeof(uint16_t);
+
+            const uint16_t * src_bf16 = nullptr;
+            if (ml.use_mmap) {
+                src_bf16 = (const uint16_t *) ((const uint8_t *) ml.mappings.at(w->idx)->addr() + w->offs);
+            } else {
+                read_buf.resize(n_elem);
+                std::lock_guard<std::mutex> lock(file_mtx);
+                const auto & file = ml.files.at(w->idx);
+                file->seek(w->offs, SEEK_SET);
+                file->read_raw(read_buf.data(), bf16_sz);
+                src_bf16 = read_buf.data();
+            }
+
+            if (ml.check_tensors && !ggml_validate_row_data(GGML_TYPE_BF16, src_bf16, bf16_sz)) {
+                std::lock_guard<std::mutex> lock(err_mtx);
+                if (failed_tensor.empty()) {
+                    failed_tensor = t->name;
+                }
+                validation_failed.store(true, std::memory_order_relaxed);
+                return;
+            }
+
+            // Pass 1: exact exponent histogram -> top-15 palette
+            uint64_t hist[256] = {};
+            for (size_t k = 0; k < n_elem; ++k) {
+                hist[(src_bf16[k] >> 7) & 0xFFu]++;
+            }
+            uint8_t exp_order[256];
+            for (int e = 0; e < 256; ++e) {
+                exp_order[e] = (uint8_t) e;
+            }
+            std::partial_sort(exp_order, exp_order + 15, exp_order + 256, [&](uint8_t a, uint8_t b) {
+                return hist[a] != hist[b] ? hist[a] > hist[b] : a < b;
+            });
+
+            uint8_t exp2code[256];
+            memset(exp2code, 15, sizeof(exp2code));
+            auto & out_meta = res[idx];
+            for (int c = 0; c < 15; ++c) {
+                out_meta.pal[c] = exp_order[c];
+                exp2code[exp_order[c]] = (uint8_t) c;
+            }
+            out_meta.pal[15] = 0;
+
+            // Pass 2: encode 128-weight blocks + lossless CSR escape list
+            const size_t z12_sz = ggml_nbytes(t);
+            z12_buf.resize(z12_sz);
+            block_bf16_z12 * dst_blocks = (block_bf16_z12 *) z12_buf.data();
+
+            out_meta.row_esc_off.resize((size_t) ne1 + 1);
+            out_meta.esc_entries.clear();
+            out_meta.esc_entries.reserve(std::max<size_t>(64, n_elem / 1000));
+
+            for (int64_t r = 0; r < ne1; ++r) {
+                out_meta.row_esc_off[r] = (uint32_t) out_meta.esc_entries.size();
+                const uint16_t * row_src = src_bf16 + r * ne0;
+                block_bf16_z12 * row_dst = dst_blocks + r * n_blocks;
+
+                for (int64_t b = 0; b < n_blocks; ++b) {
+                    const uint16_t * b_src = row_src + b * QK_BF16_Z12;
+                    block_bf16_z12 & blk   = row_dst[b];
+                    const uint32_t   b_col = (uint32_t) (b * QK_BF16_Z12);
+
+                    for (int lane = 0; lane < 32; ++lane) {
+                        uint32_t sm4 = 0;
+                        uint16_t ex4 = 0;
+                        const uint32_t base_col = b_col + (uint32_t) (lane * 4);
+                        for (int k = 0; k < 4; ++k) {
+                            const uint16_t raw  = b_src[lane * 4 + k];
+                            const uint8_t  code = exp2code[(raw >> 7) & 0xFFu];
+                            if (code < 15) {
+                                const uint32_t sm = (((uint32_t) raw >> 8) & 0x80u) | ((uint32_t) raw & 0x7Fu);
+                                sm4 |= sm << (k * 8);
+                                ex4 |= (uint16_t) code << (k * 4);
+                            } else {
+                                ex4 |= (uint16_t) 15u << (k * 4);
+                                out_meta.esc_entries.push_back((base_col + (uint32_t) k) | ((uint32_t) raw << 16));
+                            }
+                        }
+                        blk.sm[lane]   = sm4;
+                        blk.exp4[lane] = ex4;
+                    }
+                }
+            }
+            out_meta.row_esc_off[ne1] = (uint32_t) out_meta.esc_entries.size();
+
+            {
+                std::lock_guard<std::mutex> lock(upload_mtx);
+                ggml_backend_tensor_set(t, z12_buf.data(), 0, z12_sz);
+            }
+        }
+    };
+
+    std::vector<std::thread> workers;
+    workers.reserve(n_threads);
+    for (size_t it = 0; it < n_threads; ++it) {
+        workers.emplace_back(worker);
+    }
+    for (auto & th : workers) {
+        th.join();
+    }
+
+    if (validation_failed.load(std::memory_order_relaxed)) {
+        throw std::runtime_error(format("tensor '%s' has invalid data", failed_tensor.c_str()));
+    }
+
+    // Pack all escape sidecars into one GPU buffer per buffer type and attach tensor->extra
+    pimpl->bf16_z12_metas.resize(n_targets);
+
+    std::map<ggml_backend_buffer_type_t, std::vector<size_t>> by_buft;
+    for (size_t i = 0; i < n_targets; ++i) {
+        by_buft[targets[i].buft].push_back(i);
+    }
+
+    size_t total_bf16_bytes = 0;
+    size_t total_z12_bytes  = 0;
+    size_t total_esc_bytes  = 0;
+    uint64_t total_elems    = 0;
+    uint64_t total_escapes  = 0;
+
+    for (auto & [buft, indices] : by_buft) {
+        std::vector<uint32_t> esc_words;
+        std::vector<size_t>   off_idx(indices.size(), 0);
+        std::vector<size_t>   ent_idx(indices.size(), 0);
+
+        for (size_t k = 0; k < indices.size(); ++k) {
+            const size_t i = indices[k];
+            const auto & r = res[i];
+            if (r.esc_entries.empty()) {
+                continue;
+            }
+            // 16-byte (4 x uint32_t) alignment per sub-array
+            esc_words.resize((esc_words.size() + 3u) & ~size_t(3u), 0u);
+            off_idx[k] = esc_words.size();
+            esc_words.insert(esc_words.end(), r.row_esc_off.begin(), r.row_esc_off.end());
+
+            esc_words.resize((esc_words.size() + 3u) & ~size_t(3u), 0u);
+            ent_idx[k] = esc_words.size();
+            esc_words.insert(esc_words.end(), r.esc_entries.begin(), r.esc_entries.end());
+        }
+
+        const uint32_t * gpu_base = nullptr;
+        if (!esc_words.empty()) {
+            ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+            ggml_context_ptr ctx(ggml_init(ip));
+            if (!ctx) {
+                throw std::runtime_error("failed to create BF16_Z12 sidecar context");
+            }
+            ggml_tensor * esc_t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, (int64_t) esc_words.size());
+            ggml_set_name(esc_t, "bf16_z12.escapes");
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
+            if (buf == nullptr) {
+                throw std::runtime_error(format("unable to allocate %s BF16_Z12 escape buffer", ggml_backend_buft_name(buft)));
+            }
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_backend_tensor_set(esc_t, esc_words.data(), 0, esc_words.size() * sizeof(uint32_t));
+            gpu_base = (const uint32_t *) esc_t->data;
+            total_esc_bytes += esc_words.size() * sizeof(uint32_t);
+
+            std::vector<ggml_backend_buffer_ptr> bufs;
+            bufs.emplace_back(buf);
+            pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+        }
+
+        for (size_t k = 0; k < indices.size(); ++k) {
+            const size_t i = indices[k];
+            ggml_tensor * t = targets[i].tensor;
+            const auto & r = res[i];
+
+            auto & meta = pimpl->bf16_z12_metas[i];
+            meta.magic     = GGML_BF16_Z12_MAGIC;
+            memcpy(meta.pal, r.pal, sizeof(meta.pal));
+            meta.n_escapes = (uint32_t) r.esc_entries.size();
+            meta._pad      = 0;
+            if (meta.n_escapes > 0) {
+                meta.row_esc_off = gpu_base + off_idx[k];
+                meta.esc_entries = gpu_base + ent_idx[k];
+            } else {
+                meta.row_esc_off = nullptr;
+                meta.esc_entries = nullptr;
+            }
+            t->extra = &meta;
+
+            const uint64_t ne = (uint64_t) ggml_nelements(t);
+            total_elems      += ne;
+            total_escapes    += meta.n_escapes;
+            total_bf16_bytes += (size_t) ne * sizeof(uint16_t);
+            total_z12_bytes  += ggml_nbytes(t);
+        }
+    }
+
+    const double bf16_mib  = total_bf16_bytes / (1024.0 * 1024.0);
+    const double z12_mib   = total_z12_bytes  / (1024.0 * 1024.0);
+    const double esc_mib   = total_esc_bytes  / (1024.0 * 1024.0);
+    const double saved_mib = bf16_mib - (z12_mib + esc_mib);
+    const double esc_pct   = total_elems > 0 ? (100.0 * (double) total_escapes / (double) total_elems) : 0.0;
+    LLAMA_LOG_INFO("%s: %zu dense BF16 tensors -> BF16_Z12 (%.2f -> %.2f + %.2f MiB esc, saved %.2f MiB, %.4f%% esc) in %.0f ms\n",
+        __func__, n_targets, bf16_mib, z12_mib, esc_mib, saved_mib, esc_pct, (ggml_time_us() - t0) / 1000.0);
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
