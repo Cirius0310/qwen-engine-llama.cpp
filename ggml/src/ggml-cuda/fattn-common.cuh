@@ -719,7 +719,6 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, true, oob
         constexpr int cpy_ne = cpy_nb / 4;
 
         static_assert(warp_size == 32, "bad warp_size");
-        static_assert(!oob_check || use_sparse, "OOB check not compatible with cp_async");
         static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
         static_assert(J % 8 == 0, "bad J");
         static_assert((J/2) % cpy_ne == 0, "bad J");
@@ -759,6 +758,9 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, true, oob
                     // when compact_kv is used, indices is nullptr and K/V rows are stored linearly at k_VKQ_0 + i
                     const int32_t index = i < i_sup ? (indices ? indices[k_VKQ_0 + i] : (k_VKQ_0 + i)) : 0;
                     i_KV = index >= 0 ? index : 0;
+                } else if constexpr (oob_check) {
+                    // tail tile OOB rows load row 0; softmax explicitly zeros their weights
+                    i_KV = i < i_sup ? (KV_indirection && indices ? max(indices[k_VKQ_0 + i], 0) : (k_VKQ_0 + i)) : 0;
                 } else if constexpr (KV_indirection) {
                     // K/V rows given per mask column, negative rows are padding
                     i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;

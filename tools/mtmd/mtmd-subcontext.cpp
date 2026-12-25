@@ -167,7 +167,717 @@ std::map<ggml_backend_dev_t, size_t> mtmd_backends::get_mem_compute() const {
     for (ggml_backend_t b : ptrs) {
         res[ggml_backend_get_device(b)] += ggml_backend_sched_get_buffer_size(sched.get(), b);
     }
+    if (extra_mem_compute > 0 && backend != nullptr && backend != backend_cpu) {
+        res[ggml_backend_get_device(backend)] += extra_mem_compute;
+    }
     return res;
+}
+
+//
+// Async double-buffered layer streamer for Qwen3-VL with host-resident weights
+//
+
+struct mtmd_qwen3vl_streamer {
+    struct layer_slot {
+        ggml_tensor * ln_1_w    = nullptr;
+        ggml_tensor * ln_1_b    = nullptr;
+        ggml_tensor * qkv_w     = nullptr;
+        ggml_tensor * qkv_b     = nullptr;
+        ggml_tensor * o_w       = nullptr;
+        ggml_tensor * o_b       = nullptr;
+        ggml_tensor * ln_2_w    = nullptr;
+        ggml_tensor * ln_2_b    = nullptr;
+        ggml_tensor * ff_up_w   = nullptr;
+        ggml_tensor * ff_up_b   = nullptr;
+        ggml_tensor * ff_down_w = nullptr;
+        ggml_tensor * ff_down_b = nullptr;
+    };
+
+    const mtmd_model & model;
+    mtmd_backends & backends;
+    ggml_backend_t compute_backend = nullptr;
+    ggml_backend_t copy_backend    = nullptr;
+    ggml_backend_buffer_type_t dev_buft = nullptr;
+
+    ggml_backend_event_t ev_copy_done[2] = { nullptr, nullptr };
+    ggml_backend_event_t ev_comp_done[2] = { nullptr, nullptr };
+
+    ggml_backend_sched_ptr stream_sched;
+
+    // persistent small stem/post-ln/merger-bias weights on GPU (~17 MiB)
+    ggml_context_ptr        ctx_stem;
+    ggml_backend_buffer_ptr buf_stem;
+    ggml_tensor * patch_0    = nullptr;
+    ggml_tensor * patch_1    = nullptr;
+    ggml_tensor * patch_bias = nullptr;
+    ggml_tensor * pos_embd   = nullptr;
+    ggml_tensor * post_ln_w  = nullptr;
+    ggml_tensor * post_ln_b  = nullptr;
+    ggml_tensor * mm_0_b     = nullptr;
+    ggml_tensor * mm_1_b     = nullptr;
+
+    // ping-pong layer slots + aliased merger weights in one contiguous GPU buffer (~59 MiB)
+    ggml_context_ptr        ctx_slots;
+    ggml_backend_buffer_ptr buf_slots;
+    layer_slot slot[2];
+    ggml_tensor * mm_0_w = nullptr;
+    ggml_tensor * mm_1_w = nullptr;
+    bool mm1_disjoint_slot0 = false;
+
+    // activation buffer (1 x [n_embd, max_n_pos] F32 + positions [4 * max_n_pos] I32)
+    int64_t max_n_pos = 0;
+    ggml_context_ptr        ctx_io;
+    ggml_backend_buffer_ptr buf_io;
+    ggml_tensor * x_buf   = nullptr;
+    ggml_tensor * pos_dev = nullptr;
+
+    // fixed metadata buffers for layer graphs so CUDA graph keys stay stable across layers & calls
+    std::vector<uint8_t> meta_stem;
+    std::vector<uint8_t> meta_layer[2];
+    std::vector<uint8_t> meta_merger;
+    int64_t reserved_max_n_pos = 0;
+
+    static size_t align_up(size_t v, size_t a) {
+        return a > 1 ? ((v + a - 1) / a) * a : v;
+    }
+
+    static ggml_tensor * dup_like(ggml_context * ctx, const ggml_tensor * src) {
+        return ggml_new_tensor(ctx, src->type, ggml_n_dims(src), src->ne);
+    }
+
+    mtmd_qwen3vl_streamer(const mtmd_model & model, mtmd_backends & backends) :
+            model(model),
+            backends(backends),
+            compute_backend(backends.backend) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(compute_backend);
+        dev_buft = ggml_backend_get_default_buffer_type(compute_backend);
+
+        copy_backend = ggml_backend_dev_init(dev, nullptr);
+        if (!copy_backend) {
+            throw std::runtime_error("mtmd_qwen3vl_streamer: failed to create copy backend");
+        }
+        for (int s = 0; s < 2; ++s) {
+            ev_copy_done[s] = ggml_backend_event_new(dev);
+            ev_comp_done[s] = ggml_backend_event_new(dev);
+            if (!ev_copy_done[s] || !ev_comp_done[s]) {
+                throw std::runtime_error("mtmd_qwen3vl_streamer: failed to create backend events");
+            }
+        }
+
+        ggml_backend_t ptrs[2] = { compute_backend, backends.backend_cpu };
+        ggml_backend_buffer_type_t bufts[2] = { dev_buft, ggml_backend_get_default_buffer_type(backends.backend_cpu) };
+        stream_sched.reset(ggml_backend_sched_new(ptrs, bufts, 2, 512, false, true));
+
+        const size_t meta_sz = 512 * ggml_tensor_overhead() + ggml_graph_overhead_custom(512, false);
+        meta_stem.resize(meta_sz);
+        meta_layer[0].resize(meta_sz);
+        meta_layer[1].resize(meta_sz);
+        meta_merger.resize(meta_sz);
+
+        init_stem_weights();
+        init_slot_weights();
+    }
+
+    ~mtmd_qwen3vl_streamer() {
+        if (copy_backend) {
+            ggml_backend_synchronize(copy_backend);
+        }
+        if (compute_backend) {
+            ggml_backend_synchronize(compute_backend);
+        }
+        for (int s = 0; s < 2; ++s) {
+            if (ev_copy_done[s]) ggml_backend_event_free(ev_copy_done[s]);
+            if (ev_comp_done[s]) ggml_backend_event_free(ev_comp_done[s]);
+        }
+        stream_sched.reset();
+        buf_io.reset();
+        buf_slots.reset();
+        buf_stem.reset();
+        if (copy_backend) {
+            ggml_backend_free(copy_backend);
+        }
+        backends.extra_mem_compute = 0;
+    }
+
+    void update_mem_accounting() {
+        size_t total = 0;
+        if (buf_stem)  total += ggml_backend_buffer_get_size(buf_stem.get());
+        if (buf_slots) total += ggml_backend_buffer_get_size(buf_slots.get());
+        if (buf_io)    total += ggml_backend_buffer_get_size(buf_io.get());
+        if (stream_sched) {
+            total += ggml_backend_sched_get_buffer_size(stream_sched.get(), compute_backend);
+        }
+        backends.extra_mem_compute = total;
+    }
+
+    void init_stem_weights() {
+        ggml_init_params p = { ggml_tensor_overhead() * 16, nullptr, true };
+        ctx_stem.reset(ggml_init(p));
+        ggml_context * c = ctx_stem.get();
+
+        patch_0    = dup_like(c, model.patch_embeddings_0);
+        patch_1    = dup_like(c, model.patch_embeddings_1);
+        patch_bias = dup_like(c, model.patch_bias);
+        pos_embd   = dup_like(c, model.position_embeddings);
+        if (model.post_ln_w) post_ln_w = dup_like(c, model.post_ln_w);
+        if (model.post_ln_b) post_ln_b = dup_like(c, model.post_ln_b);
+        if (model.mm_0_b)    mm_0_b    = dup_like(c, model.mm_0_b);
+        if (model.mm_1_b)    mm_1_b    = dup_like(c, model.mm_1_b);
+
+        buf_stem.reset(ggml_backend_alloc_ctx_tensors(c, compute_backend));
+        if (!buf_stem) {
+            throw std::runtime_error("mtmd_qwen3vl_streamer: failed to alloc stem weights");
+        }
+
+        auto copy_once = [](ggml_tensor * dst, const ggml_tensor * src) {
+            if (dst && src) {
+                ggml_backend_tensor_set(dst, src->data, 0, ggml_nbytes(dst));
+            }
+        };
+        copy_once(patch_0,    model.patch_embeddings_0);
+        copy_once(patch_1,    model.patch_embeddings_1);
+        copy_once(patch_bias, model.patch_bias);
+        copy_once(pos_embd,   model.position_embeddings);
+        copy_once(post_ln_w,  model.post_ln_w);
+        copy_once(post_ln_b,  model.post_ln_b);
+        copy_once(mm_0_b,     model.mm_0_b);
+        copy_once(mm_1_b,     model.mm_1_b);
+    }
+
+    void init_slot_weights() {
+        const auto & l0 = model.layers[0];
+        ggml_init_params p = { ggml_tensor_overhead() * 32, nullptr, true };
+        ctx_slots.reset(ggml_init(p));
+        ggml_context * c = ctx_slots.get();
+
+        const size_t align = std::max<size_t>(256, ggml_backend_buft_get_alignment(dev_buft));
+        std::vector<std::pair<ggml_tensor *, size_t>> placements;
+
+        size_t off = 0;
+        size_t slot1_off = 0;
+        auto place = [&](ggml_tensor * t) {
+            off = align_up(off, align);
+            placements.push_back({ t, off });
+            off += ggml_backend_buft_get_alloc_size(dev_buft, t);
+        };
+
+        for (int s = 0; s < 2; ++s) {
+            if (s == 1) {
+                off = align_up(off, align);
+                slot1_off = off;
+            }
+            slot[s].ln_1_w    = dup_like(c, l0.ln_1_w);    place(slot[s].ln_1_w);
+            slot[s].ln_1_b    = dup_like(c, l0.ln_1_b);    place(slot[s].ln_1_b);
+            slot[s].qkv_w     = dup_like(c, l0.qkv_w);     place(slot[s].qkv_w);
+            slot[s].qkv_b     = dup_like(c, l0.qkv_b);     place(slot[s].qkv_b);
+            slot[s].o_w       = dup_like(c, l0.o_w);       place(slot[s].o_w);
+            slot[s].o_b       = dup_like(c, l0.o_b);       place(slot[s].o_b);
+            slot[s].ln_2_w    = dup_like(c, l0.ln_2_w);    place(slot[s].ln_2_w);
+            slot[s].ln_2_b    = dup_like(c, l0.ln_2_b);    place(slot[s].ln_2_b);
+            slot[s].ff_up_w   = dup_like(c, l0.ff_up_w);   place(slot[s].ff_up_w);
+            slot[s].ff_up_b   = dup_like(c, l0.ff_up_b);   place(slot[s].ff_up_b);
+            slot[s].ff_down_w = dup_like(c, l0.ff_down_w); place(slot[s].ff_down_w);
+            slot[s].ff_down_b = dup_like(c, l0.ff_down_b); place(slot[s].ff_down_b);
+        }
+        const size_t layers_total = align_up(off, align);
+
+        // alias mm_0_w and mm_1_w into the exact same staging buffer (used strictly after all layers finish)
+        mm_0_w = dup_like(c, model.mm_0_w);
+        mm_1_w = dup_like(c, model.mm_1_w);
+        const size_t mm_0_off = 0;
+        const size_t mm_1_off = align_up(ggml_backend_buft_get_alloc_size(dev_buft, mm_0_w), align);
+        const size_t merger_total = align_up(mm_1_off + ggml_backend_buft_get_alloc_size(dev_buft, mm_1_w), align);
+        mm1_disjoint_slot0 = (mm_1_off >= slot1_off);
+
+        const size_t total_bytes = std::max(layers_total, merger_total);
+        buf_slots.reset(ggml_backend_buft_alloc_buffer(dev_buft, total_bytes));
+        if (!buf_slots) {
+            throw std::runtime_error("mtmd_qwen3vl_streamer: failed to alloc staging slots");
+        }
+        char * base = (char *) ggml_backend_buffer_get_base(buf_slots.get());
+        for (auto & [t, toff] : placements) {
+            ggml_backend_tensor_alloc(buf_slots.get(), t, base + toff);
+        }
+        ggml_backend_tensor_alloc(buf_slots.get(), mm_0_w, base + mm_0_off);
+        ggml_backend_tensor_alloc(buf_slots.get(), mm_1_w, base + mm_1_off);
+    }
+
+    void ensure_io(int64_t n_pos) {
+        if (n_pos <= max_n_pos) {
+            return;
+        }
+        max_n_pos = n_pos;
+        const int64_t n_embd = model.hparams.n_embd;
+        ggml_init_params p = { ggml_tensor_overhead() * 8, nullptr, true };
+        ctx_io.reset(ggml_init(p));
+        x_buf   = ggml_new_tensor_3d(ctx_io.get(), GGML_TYPE_F32, n_embd, max_n_pos, 1);
+        pos_dev = ggml_new_tensor_1d(ctx_io.get(), GGML_TYPE_I32, max_n_pos * 4);
+        buf_io.reset(ggml_backend_alloc_ctx_tensors(ctx_io.get(), compute_backend));
+        if (!buf_io) {
+            throw std::runtime_error("mtmd_qwen3vl_streamer: failed to alloc io buffers");
+        }
+        update_mem_accounting();
+    }
+
+    void copy_layer_async(int il, int s) {
+        const auto & src = model.layers[il];
+        auto & dst = slot[s];
+        auto cp = [&](ggml_tensor * d, const ggml_tensor * o) {
+            ggml_backend_tensor_set_async(copy_backend, d, o->data, 0, ggml_nbytes(d));
+        };
+        cp(dst.ln_1_w,    src.ln_1_w);
+        cp(dst.ln_1_b,    src.ln_1_b);
+        cp(dst.qkv_w,     src.qkv_w);
+        cp(dst.qkv_b,     src.qkv_b);
+        cp(dst.o_w,       src.o_w);
+        cp(dst.o_b,       src.o_b);
+        cp(dst.ln_2_w,    src.ln_2_w);
+        cp(dst.ln_2_b,    src.ln_2_b);
+        cp(dst.ff_up_w,   src.ff_up_w);
+        cp(dst.ff_up_b,   src.ff_up_b);
+        cp(dst.ff_down_w, src.ff_down_w);
+        cp(dst.ff_down_b, src.ff_down_b);
+    }
+
+    struct built_graph {
+        ggml_context_ptr ctx;
+        ggml_cgraph * gf     = nullptr;
+        ggml_tensor * inp    = nullptr;
+        ggml_tensor * out    = nullptr;
+    };
+
+    built_graph build_stem(int nx, int ny) {
+        const auto & hp = model.hparams;
+        const int patch_size  = hp.patch_size;
+        const int n_patches_x = nx / patch_size;
+        const int n_patches_y = ny / patch_size;
+        const int n_pos       = n_patches_x * n_patches_y;
+        const int n_embd      = hp.n_embd;
+
+        ggml_init_params p = { meta_stem.size(), meta_stem.data(), true };
+        built_graph g;
+        g.ctx.reset(ggml_init(p));
+        ggml_context * ctx0 = g.ctx.get();
+        g.gf = ggml_new_graph_custom(ctx0, 512, false);
+
+        ggml_tensor * inp_raw = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, nx, ny, 3, 1);
+        ggml_set_name(inp_raw, "inp_raw");
+        ggml_set_input(inp_raw);
+        g.inp = inp_raw;
+
+        ggml_tensor * inp = ggml_add(ctx0,
+            ggml_conv_2d(ctx0, patch_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1),
+            ggml_conv_2d(ctx0, patch_1, inp_raw, patch_size, patch_size, 0, 0, 1, 1));
+
+        inp = ggml_permute(ctx0, inp, 1, 2, 0, 3);
+        inp = ggml_cont_4d(ctx0, inp, n_embd * 2, n_patches_x / 2, n_patches_y, 1);
+        inp = ggml_reshape_4d(ctx0, inp, n_embd * 2, n_patches_x / 2, 2, n_patches_y / 2);
+        inp = ggml_permute(ctx0, inp, 0, 2, 1, 3);
+        inp = ggml_cont_3d(ctx0, inp, n_embd, n_pos, 1);
+        inp = ggml_add(ctx0, inp, patch_bias);
+
+        ggml_tensor * learned_pos = pos_embd;
+        const int n_per_side = (int) std::sqrt(learned_pos->ne[1]);
+        if (n_patches_y != n_per_side || n_patches_x != n_per_side) {
+            learned_pos = ggml_reshape_3d(ctx0, learned_pos, n_embd, n_per_side, n_per_side);
+            learned_pos = ggml_permute(ctx0, learned_pos, 2, 0, 1, 3);
+            learned_pos = ggml_interpolate(ctx0, learned_pos, n_patches_x, n_patches_y, n_embd, 1,
+                    GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ALIGN_CORNERS);
+            learned_pos = ggml_permute(ctx0, learned_pos, 1, 2, 0, 3);
+            learned_pos = ggml_cont_2d(ctx0, learned_pos, n_embd, n_pos);
+        }
+        learned_pos = ggml_cont_4d(ctx0, learned_pos, n_embd * 2, n_patches_x / 2, n_patches_y, 1);
+        learned_pos = ggml_reshape_4d(ctx0, learned_pos, n_embd * 2, n_patches_x / 2, 2, n_patches_y / 2);
+        learned_pos = ggml_permute(ctx0, learned_pos, 0, 2, 1, 3);
+        learned_pos = ggml_cont_3d(ctx0, learned_pos, n_embd, n_pos, 1);
+        inp = ggml_add(ctx0, inp, learned_pos);
+
+        ggml_tensor * out_view = ggml_view_3d(ctx0, x_buf, n_embd, n_pos, 1, x_buf->nb[1], x_buf->nb[2], 0);
+        ggml_tensor * cp = ggml_cpy(ctx0, inp, out_view);
+        ggml_build_forward_expand(g.gf, cp);
+        g.out = cp;
+        return g;
+    }
+
+    built_graph build_layer(int s, int n_pos, bool use_fa) {
+        const auto & hp = model.hparams;
+        const int n_embd = hp.n_embd;
+        const int n_head = hp.n_head;
+        const int d_head = hp.n_embd_head > 0 ? hp.n_embd_head : n_embd / n_head;
+        const float eps  = hp.eps;
+        const float kq_scale = 1.0f / sqrtf((float) d_head);
+        int mrope_sections[4] = { d_head / 4, d_head / 4, d_head / 4, d_head / 4 };
+        const auto & sl = slot[s];
+
+        ggml_init_params p = { meta_layer[s].size(), meta_layer[s].data(), true };
+        built_graph g;
+        g.ctx.reset(ggml_init(p));
+        ggml_context * ctx0 = g.ctx.get();
+        g.gf = ggml_new_graph_custom(ctx0, 512, false);
+
+        ggml_tensor * inpL = ggml_view_3d(ctx0, x_buf, n_embd, n_pos, 1, x_buf->nb[1], x_buf->nb[2], 0);
+        ggml_tensor * positions = ggml_view_1d(ctx0, pos_dev, n_pos * 4, 0);
+
+        // ln1
+        ggml_tensor * cur = ggml_norm(ctx0, inpL, eps);
+        cur = ggml_mul(ctx0, cur, sl.ln_1_w);
+        cur = ggml_add(ctx0, cur, sl.ln_1_b);
+
+        // qkv
+        cur = ggml_mul_mat(ctx0, sl.qkv_w, cur);
+        cur = ggml_add(ctx0, cur, sl.qkv_b);
+
+        ggml_tensor * Qcur = ggml_view_3d(ctx0, cur, d_head, n_head, n_pos,
+                ggml_row_size(cur->type, d_head), cur->nb[1], 0);
+        ggml_tensor * Kcur = ggml_view_3d(ctx0, cur, d_head, n_head, n_pos,
+                ggml_row_size(cur->type, d_head), cur->nb[1], ggml_row_size(cur->type, n_embd));
+        ggml_tensor * Vcur = ggml_view_3d(ctx0, cur, d_head, n_head, n_pos,
+                ggml_row_size(cur->type, d_head), cur->nb[1], ggml_row_size(cur->type, 2 * n_embd));
+
+        Qcur = ggml_rope_multi(ctx0, Qcur, positions, nullptr,
+                d_head / 2, mrope_sections, GGML_ROPE_TYPE_VISION, 32768, 10000, 1, 0, 1, 32, 1);
+        Kcur = ggml_rope_multi(ctx0, Kcur, positions, nullptr,
+                d_head / 2, mrope_sections, GGML_ROPE_TYPE_VISION, 32768, 10000, 1, 0, 1, 32, 1);
+
+        ggml_build_forward_order(g.gf, Qcur);
+        ggml_build_forward_order(g.gf, Kcur);
+        ggml_build_forward_order(g.gf, Vcur);
+
+        ggml_tensor * q = ggml_permute(ctx0, Qcur, 0, 2, 1, 3);
+        ggml_tensor * k = ggml_permute(ctx0, Kcur, 0, 2, 1, 3);
+        if (use_fa) {
+            ggml_tensor * v = ggml_permute(ctx0, Vcur, 0, 2, 1, 3);
+            k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+            v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+            cur = ggml_flash_attn_ext(ctx0, q, k, v, nullptr, kq_scale, 0.0f, 0.0f);
+            ggml_prec_set_acc(cur, GGML_PREC_F32);
+            cur = ggml_reshape_2d(ctx0, cur, cur->ne[0] * cur->ne[1], cur->ne[2] * cur->ne[3]);
+        } else {
+            ggml_tensor * v = ggml_cont(ctx0, ggml_permute(ctx0, Vcur, 1, 2, 0, 3));
+            ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
+            kq = ggml_soft_max_ext(ctx0, kq, nullptr, kq_scale, 0.0f);
+            ggml_tensor * kqv = ggml_mul_mat(ctx0, v, kq);
+            cur = ggml_cont_2d(ctx0, ggml_permute(ctx0, kqv, 0, 2, 1, 3), kqv->ne[0] * kqv->ne[2], kqv->ne[1] * kqv->ne[3]);
+        }
+
+        // o_proj + o_b + residual 1
+        cur = ggml_mul_mat(ctx0, sl.o_w, cur);
+        cur = ggml_add(ctx0, cur, sl.o_b);
+        cur = ggml_add(ctx0, cur, inpL);
+        ggml_tensor * inpL_mid = cur;
+
+        // ln2
+        cur = ggml_norm(ctx0, inpL_mid, eps);
+        cur = ggml_mul(ctx0, cur, sl.ln_2_w);
+        cur = ggml_add(ctx0, cur, sl.ln_2_b);
+
+        // ffn: up -> up_b -> gelu -> (bf16 cast if bf16 weight) -> down -> down_b -> residual 2
+        cur = ggml_mul_mat(ctx0, sl.ff_up_w, cur);
+        cur = ggml_add(ctx0, cur, sl.ff_up_b);
+        switch (hp.ffn_op) {
+            case FFN_GELU:       cur = ggml_gelu(ctx0, cur); break;
+            case FFN_GELU_ERF:   cur = ggml_gelu_erf(ctx0, cur); break;
+            case FFN_GELU_QUICK: cur = ggml_gelu_quick(ctx0, cur); break;
+            case FFN_SILU:       cur = ggml_silu(ctx0, cur); break;
+            default:             cur = ggml_gelu(ctx0, cur); break;
+        }
+        cur = ggml_mul_mat(ctx0, sl.ff_down_w, cur);
+        cur = ggml_add(ctx0, cur, sl.ff_down_b);
+        cur = ggml_add(ctx0, inpL_mid, cur);
+
+        // write updated hidden state back to x_buf (all reads of inpL completed at residual 1)
+        ggml_tensor * out_view = ggml_view_3d(ctx0, x_buf, n_embd, n_pos, 1, x_buf->nb[1], x_buf->nb[2], 0);
+        ggml_tensor * cp = ggml_cpy(ctx0, cur, out_view);
+        ggml_build_forward_expand(g.gf, cp);
+        g.out = cp;
+        return g;
+    }
+
+    built_graph build_merger(int n_pos) {
+        const auto & hp = model.hparams;
+        const int n_embd = hp.n_embd;
+        const float eps  = hp.eps;
+
+        ggml_init_params p = { meta_merger.size(), meta_merger.data(), true };
+        built_graph g;
+        g.ctx.reset(ggml_init(p));
+        ggml_context * ctx0 = g.ctx.get();
+        g.gf = ggml_new_graph_custom(ctx0, 512, false);
+
+        ggml_tensor * cur = ggml_view_3d(ctx0, x_buf, n_embd, n_pos, 1, x_buf->nb[1], x_buf->nb[2], 0);
+        if (post_ln_w) {
+            cur = ggml_norm(ctx0, cur, eps);
+            cur = ggml_mul(ctx0, cur, post_ln_w);
+            if (post_ln_b) {
+                cur = ggml_add(ctx0, cur, post_ln_b);
+            }
+        }
+        cur = ggml_reshape_3d(ctx0, cur, n_embd * 4, n_pos / 4, 1);
+        cur = ggml_mul_mat(ctx0, mm_0_w, cur);
+        if (mm_0_b) {
+            cur = ggml_add(ctx0, cur, mm_0_b);
+        }
+        cur = ggml_gelu(ctx0, cur);
+        cur = ggml_mul_mat(ctx0, mm_1_w, cur);
+        if (mm_1_b) {
+            cur = ggml_add(ctx0, cur, mm_1_b);
+        }
+        ggml_build_forward_expand(g.gf, cur);
+        g.out = cur;
+        return g;
+    }
+
+    bool warmup(int nx, int ny, mtmd_flash_attn_type & fa_type) {
+        const int n_pos = (nx / model.hparams.patch_size) * (ny / model.hparams.patch_size);
+        ensure_io(n_pos);
+
+        if (fa_type == MTMD_FLASH_ATTN_TYPE_AUTO) {
+            auto g = build_layer(0, n_pos, true);
+            bool fa_ok = true;
+            for (int i = 0; i < ggml_graph_n_nodes(g.gf); ++i) {
+                ggml_tensor * node = ggml_graph_node(g.gf, i);
+                if (node->op == GGML_OP_FLASH_ATTN_EXT && !ggml_backend_supports_op(compute_backend, node)) {
+                    fa_ok = false;
+                    break;
+                }
+            }
+            fa_type = fa_ok ? MTMD_FLASH_ATTN_TYPE_ENABLED : MTMD_FLASH_ATTN_TYPE_DISABLED;
+        }
+
+        const bool use_fa = (fa_type == MTMD_FLASH_ATTN_TYPE_ENABLED);
+        auto g_layer = build_layer(0, n_pos, use_fa);
+        if (!ggml_backend_sched_reserve(stream_sched.get(), g_layer.gf)) {
+            return false;
+        }
+        reserved_max_n_pos = n_pos;
+        update_mem_accounting();
+        LOG_INF("%s: qwen3vl async layer streamer ready (warmup=%dx%d, stem=%.1f + slots=%.1f + io=%.1f + compute=%.1f = %.1f MiB, fa=%d)\n",
+                __func__, nx, ny,
+                ggml_backend_buffer_get_size(buf_stem.get()) / 1048576.0,
+                ggml_backend_buffer_get_size(buf_slots.get()) / 1048576.0,
+                ggml_backend_buffer_get_size(buf_io.get()) / 1048576.0,
+                ggml_backend_sched_get_buffer_size(stream_sched.get(), compute_backend) / 1048576.0,
+                backends.extra_mem_compute / 1048576.0,
+                (int) use_fa);
+        return true;
+    }
+
+    bool encode(const mtmd_image_f32 & img, bool use_fa, std::vector<float> & out_embd) {
+        const auto & hp = model.hparams;
+        const int nx = img.nx();
+        const int ny = img.ny();
+        const int patch_size  = hp.patch_size;
+        const int n_patches_x = nx / patch_size;
+        const int n_patches_y = ny / patch_size;
+        const int n_pos       = n_patches_x * n_patches_y;
+        const int n_layer     = hp.n_layer;
+
+        ensure_io(n_pos);
+        if (n_pos > reserved_max_n_pos) {
+            auto g_res = build_layer(0, n_pos, use_fa);
+            if (!ggml_backend_sched_reserve(stream_sched.get(), g_res.gf)) {
+                return false;
+            }
+            reserved_max_n_pos = n_pos;
+            update_mem_accounting();
+        }
+
+        // Prepare HWC -> CHW pixels and M-RoPE positions on CPU
+        const size_t n_pix = (size_t) nx * ny;
+        std::vector<float> inp_raw(n_pix * 3);
+        {
+            const float * src = img.get_ro_buf().data();
+            float * dst_r = inp_raw.data();
+            float * dst_g = dst_r + n_pix;
+            float * dst_b = dst_g + n_pix;
+            for (size_t i = 0; i < n_pix; ++i) {
+                dst_r[i] = src[3 * i + 0];
+                dst_g[i] = src[3 * i + 1];
+                dst_b[i] = src[3 * i + 2];
+            }
+        }
+
+        std::vector<int32_t> positions((size_t) n_pos * 4);
+        {
+            const int merge_ratio = hp.n_merge;
+            const int pw = n_patches_x / merge_ratio;
+            const int ph = n_patches_y / merge_ratio;
+            int ptr = 0;
+            for (int ty = 0; ty < ph; ++ty) {
+                for (int tx = 0; tx < pw; ++tx) {
+                    for (int dy = 0; dy < merge_ratio; ++dy) {
+                        for (int dx = 0; dx < merge_ratio; ++dx) {
+                            const int y = ty * merge_ratio + dy;
+                            const int x = tx * merge_ratio + dx;
+                            positions[            ptr] = y;
+                            positions[    n_pos + ptr] = x;
+                            positions[2 * n_pos + ptr] = y;
+                            positions[3 * n_pos + ptr] = x;
+                            ++ptr;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Start async upload of positions + layer 0 on copy_backend (overlaps Stage 0 stem!)
+        ggml_backend_tensor_set_async(copy_backend, pos_dev, positions.data(), 0, positions.size() * sizeof(int32_t));
+        copy_layer_async(0, 0);
+        ggml_backend_event_record(ev_copy_done[0], copy_backend);
+
+        // Stage 0: Stem (runs on compute_backend while layer 0 uploads)
+        {
+            auto g_stem = build_stem(nx, ny);
+            ggml_backend_sched_reset(stream_sched.get());
+            ggml_backend_sched_set_tensor_backend(stream_sched.get(), g_stem.inp, compute_backend);
+            if (!ggml_backend_sched_alloc_graph(stream_sched.get(), g_stem.gf)) {
+                return false;
+            }
+            ggml_backend_tensor_set_async(compute_backend, g_stem.inp, inp_raw.data(), 0, inp_raw.size() * sizeof(float));
+            if (ggml_backend_graph_compute_async(compute_backend, g_stem.gf) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+        }
+
+        // Build & allocate the two ping-pong layer graphs against the pre-reserved buffer
+        // (both execute strictly sequentially on compute_backend's single stream)
+        auto g_layer0 = build_layer(0, n_pos, use_fa);
+        auto g_layer1 = build_layer(1, n_pos, use_fa);
+        {
+            ggml_backend_sched_reset(stream_sched.get());
+            if (!ggml_backend_sched_alloc_graph(stream_sched.get(), g_layer0.gf)) {
+                return false;
+            }
+            const size_t sz0 = ggml_backend_sched_get_buffer_size(stream_sched.get(), compute_backend);
+            ggml_backend_sched_reset(stream_sched.get());
+            if (!ggml_backend_sched_alloc_graph(stream_sched.get(), g_layer1.gf)) {
+                return false;
+            }
+            if (ggml_backend_sched_get_buffer_size(stream_sched.get(), compute_backend) != sz0) {
+                ggml_backend_sched_reset(stream_sched.get());
+                if (!ggml_backend_sched_alloc_graph(stream_sched.get(), g_layer0.gf)) {
+                    return false;
+                }
+                update_mem_accounting();
+            }
+        }
+
+        // Stage 1: Double-buffered transformer layers
+        bool mm1_preloaded = false;
+        for (int il = 0; il < n_layer; ++il) {
+            const int s    = il & 1;
+            const int next = s ^ 1;
+
+            if (il + 1 < n_layer) {
+                if (il >= 1) {
+                    ggml_backend_event_wait(copy_backend, ev_comp_done[next]);
+                }
+                copy_layer_async(il + 1, next);
+                ggml_backend_event_record(ev_copy_done[next], copy_backend);
+            } else if (s == 0 && mm1_disjoint_slot0 && n_layer >= 2) {
+                // Last layer uses slot 0; preload mm_1_w into slot 1's memory region concurrently!
+                ggml_backend_event_wait(copy_backend, ev_comp_done[1]);
+                ggml_backend_tensor_set_async(copy_backend, mm_1_w, model.mm_1_w->data, 0, ggml_nbytes(mm_1_w));
+                mm1_preloaded = true;
+            }
+
+            ggml_backend_event_wait(compute_backend, ev_copy_done[s]);
+            if (ggml_backend_graph_compute_async(compute_backend, s == 0 ? g_layer0.gf : g_layer1.gf) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            ggml_backend_event_record(ev_comp_done[s], compute_backend);
+        }
+
+        // Stage 2: Post-LN + Merger (mm_0_w + mm_1_w aliased into buf_slots)
+        const int last_s = (n_layer - 1) & 1;
+        ggml_backend_event_wait(copy_backend, ev_comp_done[last_s]);
+        if (!mm1_preloaded) {
+            if (n_layer >= 2) {
+                ggml_backend_event_wait(copy_backend, ev_comp_done[last_s ^ 1]);
+            }
+            ggml_backend_tensor_set_async(copy_backend, mm_1_w, model.mm_1_w->data, 0, ggml_nbytes(mm_1_w));
+        }
+        ggml_backend_tensor_set_async(copy_backend, mm_0_w, model.mm_0_w->data, 0, ggml_nbytes(mm_0_w));
+        ggml_backend_event_record(ev_copy_done[0], copy_backend);
+
+        {
+            auto g_merger = build_merger(n_pos);
+            ggml_backend_sched_reset(stream_sched.get());
+            if (!ggml_backend_sched_alloc_graph(stream_sched.get(), g_merger.gf)) {
+                return false;
+            }
+            ggml_backend_event_wait(compute_backend, ev_copy_done[0]);
+            if (ggml_backend_graph_compute_async(compute_backend, g_merger.gf) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            out_embd.resize(ggml_nelements(g_merger.out));
+            ggml_backend_tensor_get_async(compute_backend, g_merger.out, out_embd.data(), 0, ggml_nbytes(g_merger.out));
+        }
+
+        ggml_backend_synchronize(compute_backend);
+        ggml_backend_synchronize(copy_backend);
+        return true;
+    }
+};
+
+mtmd_subcontext::~mtmd_subcontext() = default;
+
+ggml_backend_buffer_t mtmd_subcontext::get_device_scratch_buffer(ggml_backend_t * out_backend) const {
+    if (qwen3vl_stream && qwen3vl_stream->stream_sched && qwen3vl_stream->compute_backend) {
+        ggml_backend_buffer_t buf = ggml_backend_sched_get_buffer(
+            qwen3vl_stream->stream_sched.get(), qwen3vl_stream->compute_backend);
+        if (buf != nullptr) {
+            if (out_backend != nullptr) {
+                *out_backend = qwen3vl_stream->compute_backend;
+            }
+            return buf;
+        }
+    }
+    return nullptr;
+}
+
+bool mtmd_subcontext::use_qwen3vl_stream() const {
+    static const bool enabled = []() {
+        const char * env = std::getenv("LLAMA_MTMD_STREAM");
+        return !(env && std::strcmp(env, "0") == 0);
+    }();
+    if (!enabled) {
+        return false;
+    }
+    if (model.proj_type != PROJECTOR_TYPE_QWEN3VL ||
+            backends.backend == nullptr || backends.backend == backends.backend_cpu ||
+            !model.buf || !ggml_backend_buffer_is_host(model.buf.get())) {
+        return false;
+    }
+    if (model.n_deepstack_layers != 0 || model.class_embedding != nullptr || model.pre_ln_w != nullptr ||
+            !model.patch_embeddings_0 || !model.patch_embeddings_1 ||
+            !model.patch_bias || !model.position_embeddings ||
+            !model.mm_0_w || !model.mm_1_w || model.layers.empty()) {
+        return false;
+    }
+    const auto & l0 = model.layers[0];
+    for (const auto & l : model.layers) {
+        if (!l.ln_1_w || !l.ln_1_b || !l.qkv_w || !l.qkv_b || !l.o_w || !l.o_b ||
+                !l.ln_2_w || !l.ln_2_b || !l.ff_up_w || !l.ff_up_b || !l.ff_down_w || !l.ff_down_b ||
+                l.ff_gate_w != nullptr || l.has_deepstack()) {
+            return false;
+        }
+        auto same_desc = [](const ggml_tensor * a, const ggml_tensor * b) {
+            return a->type == b->type && ggml_are_same_shape(a, b);
+        };
+        if (!same_desc(l.ln_1_w, l0.ln_1_w) || !same_desc(l.qkv_w, l0.qkv_w) ||
+                !same_desc(l.o_w, l0.o_w) || !same_desc(l.ff_up_w, l0.ff_up_w) ||
+                !same_desc(l.ff_down_w, l0.ff_down_w)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool mtmd_subcontext::encode_qwen3vl_stream(mtmd_subctx_encode_params * params) {
+    GGML_ASSERT(qwen3vl_stream);
+    const bool use_fa = (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED);
+    return qwen3vl_stream->encode(params->imgs->entries[0], use_fa, *params->out_embd);
 }
 
 mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backends, const mtmd_subctx_params & params) :
@@ -222,6 +932,19 @@ mtmd_image_f32_batch mtmd_subcontext::get_dummy_batch() const {
 }
 
 void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
+    if (use_qwen3vl_stream()) {
+        qwen3vl_stream = std::make_unique<mtmd_qwen3vl_streamer>(model, backends);
+        const int nx = batch.entries[0].nx();
+        const int ny = batch.entries[0].ny();
+        if (qwen3vl_stream->warmup(nx, ny, flash_attn_type)) {
+            is_allocated = true;
+            LOG_INF("%s: flash attention is %s\n", __func__,
+                (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) ? "enabled" : "disabled");
+            return;
+        }
+        qwen3vl_stream.reset();
+    }
+
     support_info_graph info;
 
     if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO) {
@@ -1043,6 +1766,10 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         warmup(*params->imgs);
     }
 
+    if (qwen3vl_stream && !imgs.is_audio && n_batch_cur == 1 && params->out_embd != nullptr) {
+        return encode_qwen3vl_stream(params);
+    }
+
     if (model.proj_type == PROJECTOR_TYPE_KOKORO && !params->kokoro) {
         return encode_kokoro(params);
     }
@@ -1260,15 +1987,15 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
             for (int b = 0; b < n_batch_cur; b++) {
                 LOG_DBG("%s: copying image %d/%d to input buffer (nx=%d, ny=%d)\n", __func__, b+1, n_batch_cur, nx, ny);
                 const auto & buf = imgs.entries[b].get_ro_buf();
-                float * batch_entry = inp_raw.data() + b * (3*n);
-                for (int y = 0; y < ny; y++) {
-                    for (int x = 0; x < nx; x++) {
-                        size_t base_src = 3*(y * nx + x);
-                        size_t base_dst =    y * nx + x;
-                        batch_entry[      base_dst] = buf[base_src    ];
-                        batch_entry[1*n + base_dst] = buf[base_src + 1];
-                        batch_entry[2*n + base_dst] = buf[base_src + 2];
-                    }
+                const float * src = buf.data();
+                float * batch_entry = inp_raw.data() + (size_t) b * (3 * (size_t) n);
+                float * dst_r = batch_entry;
+                float * dst_g = batch_entry + n;
+                float * dst_b = batch_entry + 2 * (size_t) n;
+                for (size_t i = 0; i < (size_t) n; i++) {
+                    dst_r[i] = src[3 * i + 0];
+                    dst_g[i] = src[3 * i + 1];
+                    dst_b[i] = src[3 * i + 2];
                 }
             }
         }

@@ -172,9 +172,11 @@ llama_context::llama_context(
     model(model),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
-    // MTP uses the embd input for the hidden state
+    // MTP uses embd_state for the hidden state; qwen4exp MTP also supports mixed text+image batches
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(),
-                llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) {
+                llm_arch_supports_mixed_batch(model.arch) &&
+                (params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT ||
+                 (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.arch == LLM_ARCH_QWEN4EXP)))) {
     // TODO warning when creating llama_context with awkward ctx size that is not a power of 2,
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
@@ -1097,6 +1099,11 @@ void llama_context::hot_lend_compute(llama_memory_context_i * mctx) {
         hot_extend_tested = true;
         model.lm_hot->hot_extend((size_t) atoi(env) << 20);
     }
+    // test only: an owned device scratch buffer (as the server borrows from mtmd), for llama-perplexity/KLD testing
+    if (const char * env = getenv("LLAMA_HOT_SCRATCH_TEST_MIB"); env != nullptr && !hot_scratch_tested) {
+        hot_scratch_tested = true;
+        model.lm_hot->hot_set_scratch_owned((size_t) atoi(env) << 20);
+    }
     // the reserved graph points at the old views of the lent group
     for (auto & res : gf_res_prev) {
         res->reset();
@@ -1284,6 +1291,32 @@ bool llama_context::hot_extend(size_t size) {
     gf_res_prev_active = nullptr;
     ggml_backend_sched_reset(sched.get());
     return true;
+}
+
+bool llama_context::hot_set_scratch(ggml_backend_buffer_t buf, ggml_backend_t owner_backend) {
+    if (!moe_cache || model.lm_hot != moe_cache.get() || model.no_alloc()) {
+        return false;
+    }
+    synchronize();
+    if (!model.lm_hot->hot_set_scratch(buf, owner_backend)) {
+        return false;
+    }
+    // cached graphs may reference old scratch views (or omit them)
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_reserve->reset();
+    gf_res_prev_active = nullptr;
+    ggml_backend_sched_reset(sched.get());
+    return true;
+}
+
+void llama_context::hot_release_scratch() {
+    if (!moe_cache || model.lm_hot != moe_cache.get() || model.no_alloc()) {
+        return;
+    }
+    synchronize();
+    model.lm_hot->hot_release_scratch();
 }
 
 size_t llama_context::hot_state_get(uint8_t * dst, size_t size) {
@@ -2503,6 +2536,10 @@ bool llama_context::use_layer_major(uint32_t n_tokens, bool has_rows) const {
         const char * env = getenv("LLAMA_LAYER_MAJOR");
         return env == nullptr || atoi(env) != 0;
     }();
+
+    if (moe_cache && moe_cache->hot_selective_batch(n_tokens)) {
+        return false;
+    }
 
     return enabled && !has_rows && model.arch == LLM_ARCH_QWEN4EXP &&
         cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.embeddings && cparams.causal_attn &&
@@ -4021,21 +4058,37 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
             }
 
-            // the slot of the model is free: the target context waits for the device after its layer-major prefill
-            // and the experts it keeps there for decoding go back to host memory
+            // prefer the target context's idle compute buffer when the hot reserve is still intact,
+            // avoiding a ~205 ms invalidation+refill of the 2.4 GiB hot reserve during MTP prefill
             ggml_backend_buffer_t slot = nullptr;
-            lm_resident_release();
-            if (size > 0 && model.lm_buf && ggml_backend_buffer_get_size(model.lm_buf.get()) >= size &&
-                    ggml_backend_buffer_get_type(model.lm_buf.get()) == buft_dev) {
-                slot = model.lm_buf.get();
-            } else if (size > 0) {
-                mtp_stage.buf.reset(ggml_backend_buft_alloc_buffer(buft_dev, size));
-                if (mtp_stage.buf) {
-                    // the MMQ kernels read the padding after the last expert, it must not hold NaNs
-                    ggml_backend_buffer_clear(mtp_stage.buf.get(), 0);
-                    slot = mtp_stage.buf.get();
-                } else {
-                    LLAMA_LOG_WARN("%s: no room to stage %.2f MiB of MTP experts, uploading them per ubatch\n", __func__, size/1024.0/1024.0);
+            if (size > 0 && model.lm_hot != nullptr && model.lm_hot->hot_reserve_valid() &&
+                    model.lm_hot_owner != nullptr && model.lm_hot_owner != this &&
+                    model.lm_hot_owner->lm_gpu != nullptr) {
+                ggml_backend_buffer_t tgt_buf = ggml_backend_sched_get_buffer(
+                    model.lm_hot_owner->sched.get(), model.lm_hot_owner->lm_gpu);
+                if (tgt_buf != nullptr &&
+                        ggml_backend_buffer_get_type(tgt_buf) == buft_dev &&
+                        ggml_backend_buffer_get_size(tgt_buf) >= size) {
+                    model.lm_hot_owner->synchronize();
+                    model.lm_hot->hot_guard(tgt_buf, size, 0);
+                    model.lm_hot_owner->gf_res_prev_active = nullptr;
+                    slot = tgt_buf;
+                }
+            }
+            if (slot == nullptr) {
+                lm_resident_release();
+                if (size > 0 && model.lm_buf && ggml_backend_buffer_get_size(model.lm_buf.get()) >= size &&
+                        ggml_backend_buffer_get_type(model.lm_buf.get()) == buft_dev) {
+                    slot = model.lm_buf.get();
+                } else if (size > 0) {
+                    mtp_stage.buf.reset(ggml_backend_buft_alloc_buffer(buft_dev, size));
+                    if (mtp_stage.buf) {
+                        // the MMQ kernels read the padding after the last expert, it must not hold NaNs
+                        ggml_backend_buffer_clear(mtp_stage.buf.get(), 0);
+                        slot = mtp_stage.buf.get();
+                    } else {
+                        LLAMA_LOG_WARN("%s: no room to stage %.2f MiB of MTP experts, uploading them per ubatch\n", __func__, size/1024.0/1024.0);
+                    }
                 }
             }
             if (slot) {
@@ -6798,6 +6851,14 @@ int32_t llama_decode(
 
 bool llama_hot_cache_extend(llama_context * ctx, size_t size) {
     return ctx->hot_extend(size);
+}
+
+bool llama_hot_cache_set_scratch(llama_context * ctx, ggml_backend_buffer_t buf, ggml_backend_t owner_backend) {
+    return ctx->hot_set_scratch(buf, owner_backend);
+}
+
+void llama_hot_cache_release_scratch(llama_context * ctx) {
+    ctx->hot_release_scratch();
 }
 
 size_t llama_hot_cache_get_state(llama_context * ctx, uint8_t * dst, size_t size) {

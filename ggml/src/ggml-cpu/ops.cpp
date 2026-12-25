@@ -3408,7 +3408,17 @@ static void ggml_compute_forward_swiglu_f32(
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
+    const ggml_tensor * ids = dst->src[2];
+    const int64_t ids_ne0 = ids ? ids->ne[0] : 0;
+
     for (int i1 = ir0; i1 < ir1; i1++) {
+        if (ids) {
+            const int64_t i_slot = i1 % ids_ne0;
+            const int64_t i_tok  = i1 / ids_ne0;
+            if (*(const int32_t *) ((const char *) ids->data + i_tok*ids->nb[1] + i_slot*ids->nb[0]) < 0) {
+                continue;
+            }
+        }
         float * src0_p = (float *) (src0_d + i1*src0_o);
         float * src1_p = (float *) (src1_d + i1*src1_o);
 

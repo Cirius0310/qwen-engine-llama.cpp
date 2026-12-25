@@ -191,6 +191,40 @@ static __global__ void cpy_scalar_contiguous(const char * cx, char * cdst, const
     dst[i] = ggml_cuda_cast<dst_t>(x[i]);
 }
 
+// Vectorized 4-element copy for F32 -> F16 when inner dim is contiguous and 4-aligned
+// (e.g. ViT permuted K/V [d_head, n_pos, n_head, 1] -> F16 for flash attention).
+struct alignas(8) cpy_halfx4 {
+    half v[4];
+};
+
+static __global__ void cpy_f32_f16_vec4(
+        const char * __restrict__ cx, char * __restrict__ cdst,
+        const int64_t ne00_v4, const int64_t ne01, const int64_t ne02,
+        const int64_t nb01, const int64_t nb02, const int64_t nb03,
+        const int64_t nb11, const int64_t nb12, const int64_t nb13) {
+    ggml_cuda_pdl_lc();
+    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t i1 = (int64_t) blockIdx.y;
+    const int64_t i23 = (int64_t) blockIdx.z;
+    if (i0 >= ne00_v4) {
+        return;
+    }
+    const int64_t i2 = i23 % ne02;
+    const int64_t i3 = i23 / ne02;
+
+    const float4 * src_row = (const float4 *) (cx + i1 * nb01 + i2 * nb02 + i3 * nb03);
+    cpy_halfx4   * dst_row = (cpy_halfx4 *)   (cdst + i1 * nb11 + i2 * nb12 + i3 * nb13);
+
+    ggml_cuda_pdl_sync();
+    const float4 v = src_row[i0];
+    cpy_halfx4 out;
+    out.v[0] = ggml_cuda_cast<half>(v.x);
+    out.v[1] = ggml_cuda_cast<half>(v.y);
+    out.v[2] = ggml_cuda_cast<half>(v.z);
+    out.v[3] = ggml_cuda_cast<half>(v.w);
+    dst_row[i0] = out;
+}
+
 template<typename src_t, typename dst_t>
 static void ggml_cpy_scalar_contiguous_cuda(
     const char * cx, char * cdst, const int64_t ne,
@@ -532,6 +566,19 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         if (contiguous_srcs) {
             ggml_cpy_scalar_contiguous_cuda<float, half>
                 (src0_ddc, src1_ddc, ne, main_stream);
+        } else if (nb00 == sizeof(float) && nb10 == sizeof(half) &&
+                   ne00 == ne10 && ne01 == ne11 && ne02 == ne12 && src0->ne[3] == src1->ne[3] &&
+                   (ne00 % 4) == 0 &&
+                   ((uintptr_t) src0_ddc % 16) == 0 && ((uintptr_t) src1_ddc % 8) == 0 &&
+                   (nb01 % 16) == 0 && (nb02 % 16) == 0 && (nb03 % 16) == 0 &&
+                   (nb11 % 8)  == 0 && (nb12 % 8)  == 0 && (nb13 % 8)  == 0 &&
+                   ne01 <= 65535 && ne02 * src0->ne[3] <= 65535) {
+            const int64_t ne00_v4 = ne00 / 4;
+            const int threads = (int) std::min<int64_t>(256, ((ne00_v4 + 31) / 32) * 32);
+            const dim3 grid((unsigned int) ((ne00_v4 + threads - 1) / threads), (unsigned int) ne01, (unsigned int) (ne02 * src0->ne[3]));
+            const ggml_cuda_kernel_launch_params launch_params(grid, dim3(threads, 1, 1), 0, main_stream);
+            ggml_cuda_kernel_launch(cpy_f32_f16_vec4, launch_params,
+                src0_ddc, src1_ddc, ne00_v4, ne01, ne02, nb01, nb02, nb03, nb11, nb12, nb13);
         } else {
             ggml_cpy_scalar_cuda<float, half>
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);

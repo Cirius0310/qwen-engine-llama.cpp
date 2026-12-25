@@ -938,8 +938,42 @@ struct mtmd_image_f32 {
         }
         buf.resize(img.n_elements());
         const auto & u8_buf = img.get_ro_buf();
-        for (size_t i = 0; i < img.n_elements(); ++i) {
-            buf[i] = (float) u8_buf[i] / 255.0f;
+        float lut[256];
+        for (int v = 0; v < 256; ++v) {
+            lut[v] = (float) v / 255.0f;
+        }
+        const size_t n = img.n_elements();
+        float * dst = buf.data();
+        const uint8_t * src = u8_buf.data();
+        for (size_t i = 0; i < n; ++i) {
+            dst[i] = lut[src[i]];
+        }
+    }
+
+    // Fused bit-identical u8 -> normalized f32 via 256x3 LUT (single pass over memory)
+    void from_u8_normalized(const mtmd_image_u8 & img, const float mean[3], const float std[3]) {
+        auto size = img.get_size();
+        nx_ = size.width;
+        ny_ = size.height;
+        if (img.is_placeholder()) {
+            buf.clear();
+            return; // no-op
+        }
+        buf.resize(img.n_elements());
+        float lut0[256], lut1[256], lut2[256];
+        for (int v = 0; v < 256; ++v) {
+            const float f = (float) v / 255.0f;
+            lut0[v] = (f - mean[0]) / std[0];
+            lut1[v] = (f - mean[1]) / std[1];
+            lut2[v] = (f - mean[2]) / std[2];
+        }
+        const size_t npix = n_pixels();
+        float * dst = buf.data();
+        const uint8_t * src = img.get_ro_buf().data();
+        for (size_t i = 0; i < npix; ++i) {
+            dst[i * 3 + 0] = lut0[src[i * 3 + 0]];
+            dst[i * 3 + 1] = lut1[src[i * 3 + 1]];
+            dst[i * 3 + 2] = lut2[src[i * 3 + 2]];
         }
     }
 

@@ -53,6 +53,9 @@ struct mtmd_backends {
     // shapes of the last allocated graph, see alloc_graph()
     uint64_t last_graph_sig = 0;
 
+    // extra accelerator compute/staging memory owned by specialized subcontext runners (e.g. qwen3vl streamer)
+    size_t extra_mem_compute = 0;
+
     // build a graph and allocate it in the buffers reserved by the warmup
     // the graphs change shape with the input, so a graph can need another layout than the last graph with the same size:
     // in that case its layout is planned first, the buffers only grow if the graph is bigger than the warmup graphs
@@ -193,6 +196,8 @@ struct mtmd_subctx_encode_params {
     struct mtmd_subctx_enc_state * enc_state = nullptr;
 };
 
+struct mtmd_qwen3vl_streamer;
+
 struct mtmd_subcontext {
     const mtmd_model & model;
     mtmd_backends & backends;
@@ -207,8 +212,15 @@ struct mtmd_subcontext {
 
     bool support_batch = false;
 
+    std::unique_ptr<mtmd_qwen3vl_streamer> qwen3vl_stream;
+
     // model and backends must outlive the subcontext
     mtmd_subcontext(const mtmd_model & model, mtmd_backends & backends, const mtmd_subctx_params & params);
+    ~mtmd_subcontext();
+
+    bool use_qwen3vl_stream() const;
+    bool encode_qwen3vl_stream(mtmd_subctx_encode_params * params);
+    ggml_backend_buffer_t get_device_scratch_buffer(ggml_backend_t * out_backend) const;
 
     bool encode(mtmd_subctx_encode_params * params);
 

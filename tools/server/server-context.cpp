@@ -1059,6 +1059,11 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
         if (next_chunk == nullptr) {
             break;
         }
+        const char * next_cid = mtmd_input_chunk_get_id(next_chunk->get());
+        if (next_cid != nullptr && *next_cid != '\0' &&
+                slot.task->mtmd_embd_pins.find(next_cid) != slot.task->mtmd_embd_pins.end()) {
+            break;
+        }
         res = mtmd_batch_add_chunk(mbatch.get(), next_chunk->get());
         n_added += (res == 0 ? 1 : 0);
         idx_cur = next_idx;
@@ -1069,7 +1074,18 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     // TODO @ngxson : move this log line to debug when it become more stable
     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
 
+    if (slot.ctx_tgt != nullptr) {
+        llama_hot_cache_release_scratch(slot.ctx_tgt);
+    }
+
     res = mtmd_batch_encode(mbatch.get());
+
+    if (slot.ctx_tgt != nullptr) {
+        ggml_backend_t mtmd_backend = nullptr;
+        ggml_backend_buffer_t scratch_buf = mtmd_get_device_scratch_buffer(mctx, &mtmd_backend);
+        llama_hot_cache_set_scratch(slot.ctx_tgt, scratch_buf, mtmd_backend);
+    }
+
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
         return -1;
@@ -1083,63 +1099,89 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
 // note: this is not a member of server_slot because we want to run it inside yield_to_queue
 //       slot is passed as const to avoid accidental modification of the slot state
 //       some pointers are allowed to be used, they are not used by to_json()
-static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out) {
+static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out, server_mtmd_embd_cache * embd_cache = nullptr) {
     GGML_ASSERT(slot.mctx);
     const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
     int32_t res = 0;
 
-    auto try_decode = [&]() -> int32_t {
+    auto decode_with_embd = [&](float * embd) -> int32_t {
+        struct cb_data_t {
+            common_speculative * spec;
+            llama_context * ctx;
+        } cb_data = { slot.spec, slot.ctx_tgt };
+
+        static auto cb = [](const mtmd_helper_embd_batch * b, void * user_data) {
+            const auto * data = static_cast<cb_data_t *>(user_data);
+
+            common_batch batch(data->ctx);
+            for (int32_t i = 0; i < b->n_tokens; ++i) {
+                llama_pos pos[GGML_MROPE_SECTIONS] = { 0, 0, 0, 0 };
+                for (int32_t j = 0; j < b->n_pos; ++j) {
+                    pos[j] = b->pos[j * b->n_tokens + i];
+                }
+                batch.add_embd({ b->embd + (size_t) i * b->n_embd, 1, (size_t) b->n_embd }, pos, b->seq_id, false);
+            }
+
+            return common_speculative_process(data->spec, batch) ? 0 : 1;
+        };
+
+        llama_pos new_n_past; // unused for now
+        res = mtmd_helper_decode_image_chunk(
+            mctx,
+            slot.ctx_tgt,
+            chunk.get(),
+            embd,
+            slot.prompt.tokens.pos_next(),
+            slot.id,
+            llama_n_batch(slot.ctx_tgt),
+            &new_n_past,
+            cb,
+            &cb_data
+        );
+        if (res != 0) {
+            SLT_ERR(slot, "failed to decode mtmd chunk, idx = %zu, res = %d\n", idx, res);
+            return -1;
+        }
+        n_tokens_out = mtmd_input_chunk_get_n_tokens(chunk.get());
+        return 0; // success
+    };
+
+    const char * cid = mtmd_input_chunk_get_id(chunk.get());
+    const size_t n_tok = mtmd_input_chunk_get_n_tokens(chunk.get());
+    const size_t n_embd = (size_t) llama_model_n_embd_inp(llama_get_model(slot.ctx_tgt));
+    const size_t n_floats = n_tok * n_embd;
+
+    if (cid != nullptr && *cid != '\0') {
+        auto pit = slot.task->mtmd_embd_pins.find(cid);
+        if (pit != slot.task->mtmd_embd_pins.end() && pit->second && pit->second->embd.size() == n_floats) {
+            return decode_with_embd(const_cast<float *>(pit->second->embd.data()));
+        }
+        if (embd_cache != nullptr) {
+            if (auto cached = embd_cache->get_embd(cid); cached && cached->embd.size() == n_floats) {
+                slot.task->mtmd_embd_pins[cid] = cached;
+                return decode_with_embd(const_cast<float *>(cached->embd.data()));
+            }
+        }
+    }
+
+    auto try_decode = [&](bool cache_on_hit) -> int32_t {
         if (mbatch) {
             float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
             if (embd) {
-                struct cb_data_t {
-                    common_speculative * spec;
-                    llama_context * ctx;
-                } cb_data = { slot.spec, slot.ctx_tgt };
-
-                static auto cb = [](const mtmd_helper_embd_batch * b, void * user_data) {
-                    const auto * data = static_cast<cb_data_t *>(user_data);
-
-                    common_batch batch(data->ctx);
-                    for (int32_t i = 0; i < b->n_tokens; ++i) {
-                        llama_pos pos[GGML_MROPE_SECTIONS] = { 0, 0, 0, 0 };
-                        for (int32_t j = 0; j < b->n_pos; ++j) {
-                            pos[j] = b->pos[j * b->n_tokens + i];
-                        }
-                        batch.add_embd({ b->embd + (size_t) i * b->n_embd, 1, (size_t) b->n_embd }, pos, b->seq_id, false);
-                    }
-
-                    return common_speculative_process(data->spec, batch) ? 0 : 1;
-                };
-
-                llama_pos new_n_past; // unused for now
-                res = mtmd_helper_decode_image_chunk(
-                    mctx,
-                    slot.ctx_tgt,
-                    chunk.get(),
-                    embd,
-                    slot.prompt.tokens.pos_next(),
-                    slot.id,
-                    llama_n_batch(slot.ctx_tgt),
-                    &new_n_past,
-                    cb,
-                    &cb_data
-                );
-                if (res != 0) {
-                    SLT_ERR(slot, "failed to decode mtmd chunk, idx = %zu, res = %d\n", idx, res);
-                    return -1;
+                if (cache_on_hit && embd_cache != nullptr && cid != nullptr && *cid != '\0' &&
+                        mtmd_input_chunk_get_type(chunk.get()) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                    embd_cache->put_embd(cid, n_tok, embd, n_floats);
                 }
-                n_tokens_out = mtmd_input_chunk_get_n_tokens(chunk.get());
-                return 0; // success
+                return decode_with_embd(embd);
             }
         }
         return 1; // (non-error) need to create & encode batch
     };
 
     // if the batch is already exist, try searching & encode
-    res = try_decode();
+    res = try_decode(false);
     if (res == 0) {
         return 0;
     }
@@ -1154,7 +1196,7 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
         return -1;
     }
 
-    return try_decode();
+    return try_decode(true);
 }
 
 // add an encoded mtmd chunk to the batch of the text tokens, instead of decoding it on its own like process_mtmd_chunk()
@@ -1202,6 +1244,8 @@ public:
     mtmd_helper_cap mtmd_cap = {};
     // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
+    server_mtmd_embd_cache mtmd_embd_cache;
+    bool mtmd_use_non_causal = false;
     const llama_vocab * vocab = nullptr;
 
     // prompt of the "asr" chat template, for live ASR
@@ -1320,6 +1364,10 @@ private:
 
         ctx_dft   = nullptr;
         model_dft = nullptr;
+
+        if (ctx_tgt != nullptr) {
+            llama_hot_cache_set_scratch(ctx_tgt, nullptr, nullptr);
+        }
 
         llama_init.reset();
 
@@ -1447,6 +1495,7 @@ private:
             int64_t t_start = ggml_time_us();
             mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams);
             mmproj_usage_t_us = ggml_time_us() - t_start;
+            mtmd_use_non_causal = mmproj_usage.use_non_causal;
         }
 
         // the projector weights in pinned host memory (mtmd_context_params.weights_host), copied to the GPU op by op
@@ -1795,6 +1844,13 @@ private:
             }
             if (extend_bytes > 0 && !llama_hot_cache_extend(ctx_tgt, extend_bytes)) {
                 SRV_WRN("%s\n", "failed to extend hot expert cache with surplus VRAM");
+            }
+            if (mctx != nullptr) {
+                ggml_backend_t mtmd_backend = nullptr;
+                ggml_backend_buffer_t scratch_buf = mtmd_get_device_scratch_buffer(mctx, &mtmd_backend);
+                if (scratch_buf != nullptr) {
+                    llama_hot_cache_set_scratch(ctx_tgt, scratch_buf, mtmd_backend);
+                }
             }
         }
 
@@ -4999,14 +5055,70 @@ private:
                         }
                     }
 
+                    static const bool mix_mtmd_env = [] {
+                        const char * e = std::getenv("LLAMA_SERVER_MIXED_MTMD");
+                        return e == nullptr || atoi(e) != 0;
+                    }();
+                    const bool can_mix_mtmd = mix_mtmd_env &&
+                        mctx != nullptr &&
+                        !mtmd_use_non_causal &&
+                        llama_get_causal_attn(ctx_tgt) &&
+                        llama_get_memory(ctx_tgt) != nullptr;
+
+                    auto can_mix_chunk = [&](size_t chunk_idx) -> bool {
+                        if (!can_mix_mtmd) {
+                            return false;
+                        }
+                        const auto & chunk = input_tokens.find_chunk(chunk_idx);
+                        if (!chunk || mtmd_input_chunk_get_type(chunk.get()) != MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                            return false;
+                        }
+                        if (mtmd_decode_use_non_causal(mctx, chunk.get())) {
+                            return false;
+                        }
+                        return (int32_t) mtmd_input_chunk_get_n_tokens(chunk.get()) <= n_batch;
+                    };
+
+                    auto get_or_encode_mtmd_embd = [&](size_t chunk_idx, const mtmd_input_chunk * chunk) -> const float * {
+                        const char * cid = mtmd_input_chunk_get_id(chunk);
+                        const size_t n_tok = mtmd_input_chunk_get_n_tokens(chunk);
+                        const size_t n_floats = n_tok * (size_t) batch.n_embd;
+
+                        if (cid != nullptr && *cid != '\0') {
+                            auto pit = slot.task->mtmd_embd_pins.find(cid);
+                            if (pit != slot.task->mtmd_embd_pins.end() && pit->second && pit->second->embd.size() == n_floats) {
+                                return pit->second->embd.data();
+                            }
+                            if (auto cached = mtmd_embd_cache.get_embd(cid); cached && cached->embd.size() == n_floats) {
+                                slot.task->mtmd_embd_pins[cid] = cached;
+                                return cached->embd.data();
+                            }
+                        }
+
+                        float * embd = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk) : nullptr;
+                        if (!embd) {
+                            int32_t res = 0;
+                            queue_tasks.yield_to_queue([&]() {
+                                res = encode_mtmd_chunk(slot, slot.mbatch, chunk_idx);
+                            });
+                            embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk) : nullptr;
+                            if (embd != nullptr && cid != nullptr && *cid != '\0' &&
+                                    mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                                mtmd_embd_cache.put_embd(cid, n_tok, embd, n_floats);
+                            }
+                        }
+                        return embd;
+                    };
+
                     bool has_mtmd = false;
 
-                    // check if we should process the mtmd chunk
+                    // check if we should process non-mixable mtmd chunks via legacy per-chunk decode
                     while (true) {
                         auto cur_token_idx = slot.prompt.n_tokens();
                         if (
                             cur_token_idx >= slot.task->n_tokens() ||
-                            input_tokens[cur_token_idx] != LLAMA_TOKEN_NULL // encountered a text token
+                            input_tokens[cur_token_idx] != LLAMA_TOKEN_NULL || // encountered a text token
+                            can_mix_chunk(cur_token_idx) // handled inside unified mixed batch below
                         ) {
                             break;
                         }
@@ -5020,7 +5132,7 @@ private:
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
                         queue_tasks.yield_to_queue([&]() {
-                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
+                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out, &mtmd_embd_cache);
                         });
 
                         if (res != 0) {
@@ -5061,17 +5173,43 @@ private:
                         return slot.prompt.checkpoints.empty() ? -1 : slot.prompt.checkpoints.back()->n_tokens;
                     };
                     auto add_cut = [&](int64_t n) {
+                        if (n < (int64_t) slot.task->n_tokens() && input_tokens[n] == LLAMA_TOKEN_NULL) {
+                            return; // only place folded cuts at text tokens with a unique pos[0]
+                        }
                         if (slot.ckpt_cuts.empty() || slot.ckpt_cuts.back().n_tokens != n) {
                             slot.ckpt_cuts.push_back({ n, slot.prompt.tokens.pos_next(n) });
                         }
                     };
 
-                    // add prompt tokens for processing in the current batch
+                    // add prompt tokens (and mixable causal image chunks) for processing in the current batch
+                    bool mtmd_pre_decode_marked = false;
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
-                        llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
+                        const auto cur_token_idx = slot.prompt.n_tokens();
+                        llama_token cur_tok = input_tokens[cur_token_idx];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
-                            break; // end of text chunk
+                            if (!can_mix_chunk(cur_token_idx)) {
+                                break; // non-mixable media chunk: flush text batch first
+                            }
+                            const auto & chunk = input_tokens.find_chunk(cur_token_idx);
+                            const int32_t n_img_tok = (int32_t) mtmd_input_chunk_get_n_tokens(chunk.get());
+                            if (batch.size() + n_img_tok > n_batch) {
+                                break; // image does not fit in remaining batch capacity; flush first
+                            }
+                            if (!mtmd_pre_decode_marked) {
+                                metrics_pre_decode();
+                                mtmd_pre_decode_marked = true;
+                            }
+                            const float * embd = get_or_encode_mtmd_embd(cur_token_idx, chunk.get());
+                            if (!embd || !add_mtmd_chunk(slot, chunk.get(), embd, batch)) {
+                                SLT_ERR(slot, "failed to encode/add mixed mtmd chunk at idx = %zu\n", (size_t) cur_token_idx);
+                                batch.truncate(n_tokens_prev);
+                                send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
+                                slot.release();
+                                return;
+                            }
+                            slot.prompt.tokens.push_back_placeholder(chunk.get());
+                            continue;
                         }
 
                         // stop at the end of the shared prefix, the children are started from this state
@@ -5245,15 +5383,35 @@ private:
             }
 
             const auto & chunk = input_tokens.find_chunk(cur_token_idx);
+            const char * cid = mtmd_input_chunk_get_id(chunk.get());
+            const size_t n_tok = mtmd_input_chunk_get_n_tokens(chunk.get());
+            const size_t n_floats = n_tok * (size_t) batch.n_embd;
 
-            float * embd = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+            const float * embd = nullptr;
+            if (cid != nullptr && *cid != '\0') {
+                auto pit = slot.task->mtmd_embd_pins.find(cid);
+                if (pit != slot.task->mtmd_embd_pins.end() && pit->second && pit->second->embd.size() == n_floats) {
+                    embd = pit->second->embd.data();
+                } else if (auto cached = mtmd_embd_cache.get_embd(cid); cached && cached->embd.size() == n_floats) {
+                    slot.task->mtmd_embd_pins[cid] = cached;
+                    embd = cached->embd.data();
+                }
+            }
             if (!embd) {
-                // encode on the worker thread, so we can still handle metrics tasks
-                int32_t res = 0;
-                queue_tasks.yield_to_queue([&]() {
-                    res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
-                });
-                embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+                float * out_embd = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+                if (!out_embd) {
+                    // encode on the worker thread, so we can still handle metrics tasks
+                    int32_t res = 0;
+                    queue_tasks.yield_to_queue([&]() {
+                        res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
+                    });
+                    out_embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+                    if (out_embd != nullptr && cid != nullptr && *cid != '\0' &&
+                            mtmd_input_chunk_get_type(chunk.get()) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                        mtmd_embd_cache.put_embd(cid, n_tok, out_embd, n_floats);
+                    }
+                }
+                embd = out_embd;
             }
 
             if (!embd || !add_mtmd_chunk(slot, chunk.get(), embd, batch)) {
@@ -5292,7 +5450,7 @@ private:
 
         // TODO @ngxson : dft model may have different n_embd than the tgt model, so we check & reject if that's the case
         // this case is not currently used by any models, but may need to be supported in the future
-        if (spec && batch.has_embd()) {
+        if (spec && model_dft && batch.has_embd()) {
             if (llama_model_n_embd_inp(model_dft) != llama_model_n_embd_inp(model_tgt)) {
                 SRV_ERR("%s", "unsupported batch.has_embd + spec case\n");
                 throw std::runtime_error("unsupported batch.has_embd + spec case");
@@ -6047,13 +6205,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
         // process prompt
         std::vector<server_tokens> inputs;
+        server_mtmd_embd_pins mtmd_pins;
 
         if (ctx_server.mctx != nullptr && chat_session.has_template()) {
             // chat path, only the media markers from the chat template are replaced by files
-            inputs.push_back(process_mtmd_chat_prompt(ctx_server.mctx, chat_session, files, ctx_server.init_opt));
+            inputs.push_back(process_mtmd_chat_prompt(ctx_server.mctx, chat_session, files, ctx_server.init_opt,
+                    false, &ctx_server.mtmd_embd_cache, &mtmd_pins));
         } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
-            inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
+            inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt,
+                    false, &ctx_server.mtmd_embd_cache, &mtmd_pins));
         } else {
             // Everything else, including multimodal completions.
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
@@ -6067,6 +6228,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.id = rd.get_new_id();
 
             task.tokens = std::move(inputs[i]);
+            task.mtmd_embd_pins = mtmd_pins;
             task.params = server_schema::eval_llama_cmpl_schema(
                     ctx_server.vocab,
                     params,

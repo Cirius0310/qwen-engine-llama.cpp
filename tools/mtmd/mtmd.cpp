@@ -1000,7 +1000,10 @@ struct mtmd_context {
             tiny_voca_flash_attn = ctx_params.flash_attn_type;
         }
         for (size_t i = 0; i < backends->ptrs.size(); ++i) {
-            const size_t size = ggml_backend_sched_get_buffer_size(backends->sched.get(), backends->ptrs[i]);
+            size_t size = ggml_backend_sched_get_buffer_size(backends->sched.get(), backends->ptrs[i]);
+            if (i == 0 && backends->backend != backends->backend_cpu) {
+                size += backends->extra_mem_compute;
+            }
             if (size > 1) {
                 LOG_INF("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
                         ggml_backend_buft_name(backends->bufts[i]), size / 1024.0 / 1024.0);
@@ -2837,6 +2840,33 @@ int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) 
 
 float * mtmd_get_output_embd(mtmd_context * ctx) {
     return ctx->out_embd.data();
+}
+
+ggml_backend_buffer_t mtmd_get_device_scratch_buffer(mtmd_context * ctx, ggml_backend_t * out_backend) {
+    if (out_backend != nullptr) {
+        *out_backend = nullptr;
+    }
+    if (!ctx) {
+        return nullptr;
+    }
+    if (ctx->ctx_v) {
+        ggml_backend_buffer_t buf = ctx->ctx_v->get_device_scratch_buffer(out_backend);
+        if (buf != nullptr) {
+            return buf;
+        }
+    }
+    if (ctx->backends && ctx->backends->sched &&
+            ctx->backends->backend != nullptr && ctx->backends->backend != ctx->backends->backend_cpu) {
+        ggml_backend_buffer_t buf = ggml_backend_sched_get_buffer(
+            ctx->backends->sched.get(), ctx->backends->backend);
+        if (buf != nullptr) {
+            if (out_backend != nullptr) {
+                *out_backend = ctx->backends->backend;
+            }
+            return buf;
+        }
+    }
+    return nullptr;
 }
 
 //

@@ -508,6 +508,13 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
     return {nullptr, nullptr};
 }
 
+void mtmd_helper_sha256_hex(const unsigned char * buf, size_t len, char out_hex[65]) {
+    const std::string hex = hash_sha256_hex(buf, len);
+    const size_t n = std::min<size_t>(hex.size(), 64);
+    memcpy(out_hex, hex.data(), n);
+    out_hex[n] = '\0';
+}
+
 mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(const mtmd_context * ctx, const unsigned char * buf, size_t len, bool placeholder,
                                                             mtmd_helper_init_opt opt) {
     return mtmd_helper_bitmap_init_impl(ctx, nullptr, buf, len, placeholder, opt);

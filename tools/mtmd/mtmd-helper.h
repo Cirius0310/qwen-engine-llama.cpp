@@ -90,6 +90,9 @@ MTMD_API struct mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(
                     bool placeholder,
                     struct mtmd_helper_init_opt opt);
 
+// helper function to compute SHA-256 hex digest (64 hex chars + NUL) of raw media bytes
+MTMD_API void mtmd_helper_sha256_hex(const unsigned char * buf, size_t len, char out_hex[65]);
+
 // helper function to construct a mtmd_bitmap from a buffer containing a file
 // supported formats:
 //     image: formats supported by stb_image: jpg, png, bmp, gif, etc.

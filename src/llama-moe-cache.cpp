@@ -1033,6 +1033,9 @@ struct llama_moe_cache::impl {
         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
         ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
+        ggml_tensor * sel_hot_map   = nullptr; // selective prefill: Split B lookup when hot group is active
+        ggml_tensor * sel_nohot_map = nullptr; // selective prefill: Split B trigger when hot group is skipped (overlapped LENT)
+        ggml_tensor * scratch_map   = nullptr; // selective prefill: Split D scratch-bank slot map
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
@@ -1045,6 +1048,7 @@ struct llama_moe_cache::impl {
         int32_t ip;           // index of the bank
         ggml_tensor * cached; // view of the bank used in place of the host experts
         llama_moe_cache_scales scales;
+        ggml_tensor * scratch = nullptr; // temporary scratch bank handle for selective prefill
     };
 
     struct stats {
@@ -1151,6 +1155,45 @@ struct llama_moe_cache::impl {
     bool                      swap_async_on   = false;
     bool                      swap_async_init = false;
 
+    // hot mode: per-expert selective GPU/CPU hybrid prefill using a borrowed idle device buffer (e.g. mtmd compute buffer)
+    enum sel_map_kind { SEL_MAP_HOT, SEL_MAP_NOHOT, SEL_MAP_SCRATCH };
+    std::unordered_map<const ggml_tensor *, std::pair<int32_t, sel_map_kind>> sel_map_of;
+
+    bool    sel_enabled    = true;  // LLAMA_HOT_SELECTIVE_PREFILL
+    int32_t sel_min_tok    = 0;     // LLAMA_HOT_SELECTIVE_MIN_TOK: 0 = dynamic per-layer GPU/CPU equilibrium; >0 = fixed min tokens
+    int64_t sel_min_ubatch = 128;   // LLAMA_HOT_SELECTIVE_MIN_UBATCH: min ubatch size to activate selective scratch
+    int64_t sel_max_batch  = 3650;  // LLAMA_HOT_SELECTIVE_MAX_BATCH: exact crossover vs layer-major (1080p..1440p selective, >=2 full ubatches layer-major)
+    bool    sel_async      = true;  // LLAMA_HOT_SELECTIVE_ASYNC: overlap scratch H2D upload behind e_hot + e_cpu
+    bool    sel_debug_log  = false; // LLAMA_HOT_SELECTIVE_LOG: log per-ubatch selective stats
+
+    ggml_context_ptr          ctx_scratch;
+    ggml_backend_buffer_t     scratch_buf         = nullptr; // alias of scratch_parent (or scratch_owned_buf), USAGE_WEIGHTS
+    ggml_backend_buffer_ptr   scratch_owned_buf;             // owned buffer (test only: LLAMA_HOT_SCRATCH_TEST_MIB)
+    ggml_backend_buffer_t     scratch_parent      = nullptr;
+    void *                    scratch_parent_base = nullptr;
+    size_t                    scratch_parent_size = 0;
+    ggml_backend_t            scratch_owner       = nullptr;
+    int32_t                   scratch_n_slots     = 0;
+    std::vector<ggml_tensor *> scratch_banks;
+    bool                      scratch_pad_dirty      = true;
+    bool                      scratch_upload_pending = false;
+    int32_t                   scratch_planned_il     = -1;
+
+    ggml_context_ptr          ctx_scratch_host;
+    ggml_backend_buffer_ptr   buf_scratch_host;
+    std::vector<int32_t>      sel_neg_map;
+    std::vector<int32_t>      sel_cnt;
+    std::vector<std::pair<int32_t, int32_t>> sel_cands;
+    std::vector<hot_piece>    sel_pieces;
+
+    size_t  sel_layers_run   = 0;
+    size_t  sel_pairs_hot    = 0;
+    size_t  sel_pairs_scr    = 0;
+    size_t  sel_pairs_cpu    = 0;
+    size_t  sel_experts_scr  = 0;
+    size_t  sel_upload_bytes = 0;
+    int64_t sel_wait_us      = 0;
+
     // hot mode: the expert routing of one generation step in routing_every, see LLAMA_ROUTING_LOG
     FILE *  routing       = nullptr;
     int64_t routing_every = 4;
@@ -1182,6 +1225,12 @@ struct llama_moe_cache::impl {
             hot_margin = (float)   env("LLAMA_HOT_MARGIN",    hot_margin);
             hot_prefill_max     = std::max<int64_t>(16, (int64_t) env("LLAMA_HOT_PREFILL_MAX",     (double) hot_prefill_max));
             hot_prefill_cpu_max = std::max<int64_t>(16, (int64_t) env("LLAMA_HOT_PREFILL_CPU_MAX", (double) hot_prefill_cpu_max));
+            sel_enabled    = env("LLAMA_HOT_SELECTIVE_PREFILL",    1.0) != 0.0;
+            sel_min_tok    = std::max<int32_t>(0,  (int32_t) env("LLAMA_HOT_SELECTIVE_MIN_TOK",    (double) sel_min_tok));
+            sel_min_ubatch = std::max<int64_t>(17, (int64_t) env("LLAMA_HOT_SELECTIVE_MIN_UBATCH", (double) sel_min_ubatch));
+            sel_max_batch  = std::max<int64_t>(0,  (int64_t) env("LLAMA_HOT_SELECTIVE_MAX_BATCH",  (double) sel_max_batch));
+            sel_async      = env("LLAMA_HOT_SELECTIVE_ASYNC",      1.0) != 0.0;
+            sel_debug_log  = env("LLAMA_HOT_SELECTIVE_LOG",        0.0) != 0.0;
             if (const char * path = getenv("LLAMA_ROUTING_LOG"); path != nullptr && *path) {
                 routing = fopen(path, "ab");
                 if (routing == nullptr) {
@@ -1711,6 +1760,10 @@ struct llama_moe_cache::impl {
                 ggml_backend_buffer_free(g.buf);
             }
         }
+        if (scratch_buf != nullptr && scratch_buf != scratch_owned_buf.get()) {
+            ggml_backend_buffer_free(scratch_buf);
+            scratch_buf = nullptr;
+        }
         if (kv_alias != nullptr) {
             ggml_backend_buffer_free(kv_alias);
         }
@@ -1802,6 +1855,198 @@ struct llama_moe_cache::impl {
         return it != bindings.end() ? it->second.cached : nullptr;
     }
 
+    ggml_tensor * get_scratch_experts(const ggml_tensor * w) const {
+        const auto it = bindings.find(w);
+        return it != bindings.end() ? it->second.scratch : nullptr;
+    }
+
+    bool selective_batch(uint32_t n_tokens) const {
+        return reserve != nullptr && use_neg_id && sel_enabled && !hot_held &&
+            scratch_n_slots > 0 && scratch_buf != nullptr &&
+            n_tokens > 0 && (int64_t) n_tokens <= sel_max_batch;
+    }
+
+    bool can_selective_prefill(int32_t il, int64_t n_tokens) const {
+        if (!sel_enabled || reserve == nullptr || !use_neg_id || hot_held ||
+                scratch_n_slots <= 0 || scratch_buf == nullptr) {
+            return false;
+        }
+        if (n_tokens < sel_min_ubatch || n_tokens > hot_prefill_max) {
+            return false;
+        }
+        if (il < 0 || il >= (int32_t) layers.size()) {
+            return false;
+        }
+        const layer & l = layers[il];
+        return l.ig >= 0 && l.cpu_map != nullptr && l.scratch_map != nullptr &&
+            l.sel_hot_map != nullptr && l.sel_nohot_map != nullptr;
+    }
+
+    bool can_selective_hot(int32_t il) const {
+        const layer & l = layers[il];
+        return l.ig >= 0 && groups[l.ig].active && !groups[l.ig].skip;
+    }
+
+    bool set_scratch(ggml_backend_buffer_t buf, ggml_backend_t owner_backend) {
+        if (reserve == nullptr || devices.empty()) {
+            return false;
+        }
+        if (buf != nullptr && buf == scratch_parent &&
+                ggml_backend_buffer_get_base(buf) == scratch_parent_base &&
+                ggml_backend_buffer_get_size(buf) == scratch_parent_size &&
+                owner_backend == scratch_owner) {
+            // owner reused its buffer without reallocating: just re-zero the +1 MMQ pad slot before next use
+            scratch_pad_dirty = true;
+            return false;
+        }
+        const bool had_scratch = scratch_n_slots > 0;
+        hot_swap_sync(/*publish=*/true);
+        ggml_backend_synchronize(devices[0].backend);
+        if (scratch_owner != nullptr && scratch_owner != devices[0].backend) {
+            ggml_backend_synchronize(scratch_owner);
+        }
+        if (scratch_buf != nullptr && scratch_buf != scratch_owned_buf.get()) {
+            ggml_backend_buffer_free(scratch_buf);
+        }
+        scratch_buf            = nullptr;
+        scratch_banks.clear();
+        scratch_n_slots        = 0;
+        scratch_parent         = nullptr;
+        scratch_parent_base    = nullptr;
+        scratch_parent_size    = 0;
+        scratch_owner          = nullptr;
+        scratch_upload_pending = false;
+        scratch_planned_il     = -1;
+        scratch_pad_dirty      = true;
+        for (auto & [w, b] : bindings) {
+            b.scratch = nullptr;
+        }
+        ctx_scratch.reset();
+
+        if (buf == nullptr || !can_add_group() || !sel_enabled || !use_neg_id) {
+            return had_scratch;
+        }
+        if (ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)) != ggml_backend_get_device(devices[0].backend)) {
+            LLAMA_LOG_WARN("%s: scratch buffer is not on the hot-cache device, selective prefill disabled\n", __func__);
+            return had_scratch;
+        }
+
+        const auto ia = std::find_if(groups.begin(), groups.end(), [](const group & g) {
+            return g.where == group::IN_RESERVE && g.n_slots > 0;
+        });
+        if (ia == groups.end()) {
+            return had_scratch;
+        }
+        const size_t align    = ggml_backend_buffer_get_alignment(buf);
+        const size_t buf_size = ggml_backend_buffer_get_size(buf);
+        const int32_t n_slots = std::min<int32_t>(128, slots_in(buf_size, align));
+        if (n_slots < 32) {
+            LLAMA_LOG_INFO("%s: %.1f MiB scratch buffer is too small (%d slots < 32)\n",
+                __func__, buf_size / 1048576.0, n_slots);
+            return had_scratch;
+        }
+
+        const std::vector<int32_t> hot = hot_layers();
+        const size_t n_tensors = ia->ref.size() * (1 + layers.size());
+        ggml_init_params params = {
+            /*.mem_size   =*/ n_tensors * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ctx_scratch.reset(ggml_init(params));
+        GGML_ASSERT(ctx_scratch);
+
+        scratch_buf = (buf == scratch_owned_buf.get()) ? buf : ggml_backend_buffer_init_alias(buf);
+        ggml_backend_buffer_set_usage(scratch_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_tallocr talloc = ggml_tallocr_new(scratch_buf);
+        for (const ggml_tensor * t : ia->ref) {
+            ggml_tensor * bank = ggml_new_tensor_3d(ctx_scratch.get(), t->type, t->ne[0], t->ne[1], n_slots + n_zero + 1);
+            ggml_format_name(bank, "moe_scratch.%s", t->name);
+            GGML_ASSERT(ggml_tallocr_alloc(&talloc, bank) == GGML_STATUS_SUCCESS);
+            scratch_banks.push_back(bank);
+        }
+        for (int32_t il : hot) {
+            const layer & l = layers[il];
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                ggml_tensor * bank = scratch_banks[ip];
+                ggml_tensor * view = ggml_new_tensor_3d(ctx_scratch.get(), bank->type, bank->ne[0], bank->ne[1], n_slots + n_zero);
+                GGML_ASSERT(view->nb[1] == bank->nb[1] && view->nb[2] == bank->nb[2]);
+                ggml_format_name(view, "moe_scratch.%s", l.experts[ip]->name);
+                view->data   = bank->data;
+                view->buffer = bank->buffer;
+                bindings.at(l.experts[ip]).scratch = view;
+            }
+        }
+
+        // lazily allocate host maps (3 per hot layer, ~120 KiB total)
+        if (!buf_scratch_host) {
+            const int32_t n_expert = ia->lru.n_expert;
+            sel_neg_map.assign(n_expert, -1);
+            sel_cnt.assign(n_expert, 0);
+            sel_cands.reserve(n_expert);
+            ggml_init_params hparams = {
+                /*.mem_size   =*/ (hot.size() * 3 + 4) * ggml_tensor_overhead(),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            ctx_scratch_host.reset(ggml_init(hparams));
+            GGML_ASSERT(ctx_scratch_host);
+            for (int32_t il : hot) {
+                layer & l = layers[il];
+                l.sel_hot_map   = ggml_new_tensor_2d(ctx_scratch_host.get(), GGML_TYPE_I32, 1, n_expert);
+                l.sel_nohot_map = ggml_new_tensor_2d(ctx_scratch_host.get(), GGML_TYPE_I32, 1, n_expert);
+                l.scratch_map   = ggml_new_tensor_2d(ctx_scratch_host.get(), GGML_TYPE_I32, 1, n_expert);
+                ggml_format_name(l.sel_hot_map,   "moe_sel_hot_map.%d",   il);
+                ggml_format_name(l.sel_nohot_map, "moe_sel_nohot_map.%d", il);
+                ggml_format_name(l.scratch_map,   "moe_scratch_map.%d",   il);
+                sel_map_of.emplace(l.sel_hot_map,   std::make_pair(il, SEL_MAP_HOT));
+                sel_map_of.emplace(l.sel_nohot_map, std::make_pair(il, SEL_MAP_NOHOT));
+                sel_map_of.emplace(l.scratch_map,   std::make_pair(il, SEL_MAP_SCRATCH));
+            }
+            ggml_backend_buffer_type_t buft_host = ggml_backend_cpu_buffer_type();
+            buf_scratch_host = llama_memory_bufs::alloc_buf(ctx_scratch_host.get(), buft_host, false, "MoE scratch maps");
+            ggml_backend_buffer_clear(buf_scratch_host.get(), 0xff); // all -1
+            ggml_backend_buffer_set_usage(buf_scratch_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        }
+
+        scratch_n_slots     = n_slots;
+        scratch_parent      = buf;
+        scratch_parent_base = ggml_backend_buffer_get_base(buf);
+        scratch_parent_size = buf_size;
+        scratch_owner       = owner_backend;
+        scratch_pad_dirty   = true;
+
+        LLAMA_LOG_INFO("llama_moe_cache: selective prefill scratch bank: %.1f MiB -> %d temporary GPU expert slots "
+            "(min_tok=%d, min_ubatch=%lld, max_batch=%lld, async=%d)\n",
+            buf_size / 1048576.0, n_slots, sel_min_tok, (long long) sel_min_ubatch, (long long) sel_max_batch, (int) sel_async);
+        return true;
+    }
+
+    bool set_scratch_owned(size_t size) {
+        if (!can_add_group() || devices.empty() || size == 0) {
+            return false;
+        }
+        ggml_backend_buffer_type_t buft = devices[0].buft;
+        scratch_owned_buf.reset(ggml_backend_buft_alloc_buffer(buft, size));
+        if (!scratch_owned_buf) {
+            return false;
+        }
+        return set_scratch(scratch_owned_buf.get(), nullptr);
+    }
+
+    void release_scratch() {
+        if (scratch_n_slots <= 0) {
+            return;
+        }
+        hot_swap_sync(/*publish=*/true);
+        if (!devices.empty()) {
+            ggml_backend_synchronize(devices[0].backend);
+        }
+        scratch_upload_pending = false;
+        scratch_planned_il     = -1;
+        scratch_pad_dirty      = true;
+    }
+
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const {
         const auto it = bindings.find(w);
         return it != bindings.end() ? it->second.scales[kind] : nullptr;
@@ -1842,7 +2087,281 @@ struct llama_moe_cache::impl {
         return n;
     }
 
+    bool copy_selective(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph,
+            int32_t il, sel_map_kind kind) {
+        GGML_UNUSED(src);
+        layer & l = layers[il];
+        group & g = groups[l.ig];
+        GGML_ASSERT(backend == devices[g.id].backend);
+
+        if (kind == SEL_MAP_SCRATCH) {
+            GGML_ASSERT(scratch_planned_il == il);
+            if (scratch_upload_pending) {
+                const int64_t tw0 = ggml_time_us();
+                {
+                    std::unique_lock<std::mutex> lock(swap_mtx);
+                    swap_cv.wait(lock, [this] { return !swap_busy; });
+                }
+                ggml_backend_event_wait(backend, swap_ev);
+                scratch_upload_pending = false;
+                sel_wait_us += ggml_time_us() - tw0;
+            }
+            ggml_backend_tensor_set_async(backend, dst, l.scratch_map->data, 0, ggml_nbytes(l.scratch_map));
+            return true;
+        }
+
+        // SEL_MAP_HOT or SEL_MAP_NOHOT: Split B trigger
+        const bool has_hot = (kind == SEL_MAP_HOT);
+
+        const int n_nodes = ggml_graph_n_nodes(graph);
+        const ggml_tensor * lookup = nullptr;
+        for (int i = 0; i < n_nodes && lookup == nullptr; ++i) {
+            const ggml_tensor * node = ggml_graph_node(graph, i);
+            if (node->op == GGML_OP_GET_ROWS && node->src[0] == dst) {
+                lookup = node;
+            }
+        }
+        GGML_ASSERT(lookup != nullptr);
+
+        const ggml_tensor * sel = lookup->src[1];
+        for (int i = 0; i < n_nodes; ++i) {
+            const ggml_tensor * node = ggml_graph_node(graph, i);
+            if (node == sel || node == sel->view_src) {
+                GGML_ABORT("the experts of layer %d are selected in the same split as their MoE selective lookup", il);
+            }
+        }
+        GGML_ASSERT(ggml_is_contiguous(sel));
+
+        const int32_t n_used = l.n_used;
+        GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
+        const int64_t n_tokens = ggml_nelements(sel) / n_used;
+
+        ids.resize(ggml_nelements(sel));
+        if (!ids_pin || ggml_backend_buffer_get_size(ids_pin.get()) < ggml_nbytes(sel)) {
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+            ids_pin.reset(buft != nullptr ? ggml_backend_buft_alloc_buffer(buft, std::max<size_t>(ggml_nbytes(sel), 4096)) : nullptr);
+        }
+        void * ids_dst = ids_pin ? ggml_backend_buffer_get_base(ids_pin.get()) : (void *) ids.data();
+        ggml_backend_tensor_get_async(backend, sel, ids_dst, 0, ggml_nbytes(sel));
+        ggml_backend_synchronize(backend);
+        if (ids_dst != (void *) ids.data()) {
+            memcpy(ids.data(), ids_dst, ggml_nbytes(sel));
+        }
+
+        if (trace != nullptr) {
+            write_trace(il, n_used);
+        }
+
+        // refill non-overlapped hot groups if empty (e.g. after a >4500-tok layer-major prefill)
+        if (has_hot && !g.ok && !g.overlapped) {
+            refill(backend);
+        }
+        if (il == hot_first && hot_prefill_counted) {
+            bool any_empty = false;
+            for (const group & gr : groups) {
+                if (gr.n_slots > 0 && gr.active && gr.ok && !gr.overlapped && gr.lru.n_filled == 0) {
+                    any_empty = true;
+                    break;
+                }
+            }
+            if (any_empty) {
+                swap(backend, INT32_MAX);
+            }
+        }
+        count_prefill(il, n_tokens, n_used);
+        if (il != hot_first) {
+            hot_prefill_counted = true;
+        }
+        const int64_t clock_step = std::min<int64_t>(n_tokens, 32);
+        hot_clock[il] += clock_step;
+        g.lru.clock[il] += clock_step;
+        static const int verify = [] { const char * e = getenv("LLAMA_HOT_VERIFY"); return e ? atoi(e) : 0; }();
+        if (verify > 0 && il == hot_first) {
+            hot_verify(backend);
+        }
+
+        if (scratch_pad_dirty) {
+            // ensure the +1 MMQ padding slot after scratch_n_slots is zeroed after mtmd used the buffer
+            for (ggml_tensor * bank : scratch_banks) {
+                ggml_backend_tensor_memset(bank, 0, (size_t) scratch_n_slots * bank->nb[2], (bank->ne[2] - scratch_n_slots) * bank->nb[2]);
+            }
+            scratch_pad_dirty = false;
+        }
+
+        const int32_t n_expert = g.lru.n_expert;
+        std::fill(sel_cnt.begin(), sel_cnt.end(), 0);
+        for (int32_t e : ids) {
+            GGML_ASSERT(e >= 0 && e < n_expert);
+            sel_cnt[e]++;
+        }
+
+        const int32_t * hot_slots = (has_hot && g.ok && !g.overlapped) ? g.lru.slot_map[il] : nullptr;
+
+        sel_cands.clear();
+        size_t pairs_hot = 0;
+        for (int32_t e = 0; e < n_expert; ++e) {
+            const int32_t c = sel_cnt[e];
+            if (c == 0) {
+                continue;
+            }
+            if (hot_slots != nullptr && hot_slots[e] >= 0 && hot_slots[e] < g.n_slots) {
+                pairs_hot += (size_t) c;
+            } else if (sel_min_tok == 0 || c >= sel_min_tok) {
+                sel_cands.emplace_back(c, e);
+            }
+        }
+
+        if (sel_min_tok == 0 && !sel_cands.empty()) {
+            // Dynamic per-layer equilibrium: sort misses by token count descending and pick prefix k*
+            // that minimizes max(t_h2d(k), head_start + t_cpu(k..M-1)) + t_scr_gpu(k)
+            std::sort(sel_cands.begin(), sel_cands.end(), [](const auto & a, const auto & b) {
+                return a.first != b.first ? a.first > b.first : a.second < b.second;
+            });
+            size_t expert_bytes = 0;
+            for (const ggml_tensor * w : l.experts) {
+                expert_bytes += w->nb[2];
+            }
+            // Calibrated for PCIe 3.0 x16 (~11.0 GiB/s effective with 8 MiB ping-pong) vs 8-core AVX2 CPU
+            const double t_h2d_per_exp = (double) expert_bytes / (11.0 * 1024.0 * 1024.0 * 1024.0) * 1000.0; // ~0.29 ms for 3.19 MiB
+            const double t_cpu_per_exp = 0.08;  // ms/expert DDR4 read overhead
+            const double t_cpu_per_tok = 0.012; // ms/pair AVX2 Q8_0 compute
+            const double t_gpu_per_exp = 0.03;  // ms/expert incremental GPU MMQ compute
+            // GPU Split B (e_hot + shared expert + cur D2H) gives swap_thread a head start over e_cpu
+            const double head_start = (hot_slots != nullptr ? 3.5 : 1.0) * std::min(1.0, (double) n_tokens / 2048.0);
+
+            double rem_cpu = 0.0;
+            for (const auto & ce : sel_cands) {
+                rem_cpu += t_cpu_per_exp + t_cpu_per_tok * (double) ce.first;
+            }
+            const int32_t k_max = std::min<int32_t>((int32_t) sel_cands.size(), scratch_n_slots);
+            int32_t best_k    = 0;
+            double  best_cost = head_start + rem_cpu;
+            double  h2d       = 0.0;
+            for (int32_t k = 1; k <= k_max; ++k) {
+                const int32_t cnt = sel_cands[k - 1].first;
+                h2d     += t_h2d_per_exp;
+                rem_cpu -= t_cpu_per_exp + t_cpu_per_tok * (double) cnt;
+                const double cost = std::max(h2d, head_start + std::max(0.0, rem_cpu)) + k * t_gpu_per_exp;
+                if (cost < best_cost) {
+                    best_cost = cost;
+                    best_k    = k;
+                }
+            }
+            sel_cands.resize(best_k);
+        } else if ((int32_t) sel_cands.size() > scratch_n_slots) {
+            std::partial_sort(sel_cands.begin(), sel_cands.begin() + scratch_n_slots, sel_cands.end(),
+                [](const auto & a, const auto & b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+            sel_cands.resize(scratch_n_slots);
+        }
+        // sort by expert id ascending so adjacent experts coalesce into single DMA transfers
+        std::sort(sel_cands.begin(), sel_cands.end(), [](const auto & a, const auto & b) {
+            return a.second < b.second;
+        });
+
+        int32_t * scr_map = (int32_t *) l.scratch_map->data;
+        std::fill(scr_map, scr_map + n_expert, -1);
+
+        size_t pairs_scr = 0;
+        for (int32_t s = 0; s < (int32_t) sel_cands.size(); ++s) {
+            const int32_t e = sel_cands[s].second;
+            scr_map[e] = s;
+            pairs_scr += (size_t) sel_cands[s].first;
+        }
+
+        // remaining misses go to CPU
+        int32_t * cpu_map = (int32_t *) l.cpu_map->data;
+        for (int32_t e : l.cpu_experts) {
+            cpu_map[e] = -1;
+        }
+        l.cpu_experts.clear();
+        size_t pairs_cpu = 0;
+        for (int32_t e = 0; e < n_expert; ++e) {
+            const int32_t c = sel_cnt[e];
+            if (c == 0) {
+                continue;
+            }
+            const bool is_hot = hot_slots != nullptr && hot_slots[e] >= 0 && hot_slots[e] < g.n_slots;
+            if (!is_hot && scr_map[e] < 0) {
+                cpu_map[e] = e;
+                l.cpu_experts.push_back(e);
+                pairs_cpu += (size_t) c;
+            }
+        }
+
+        // build scratch upload pieces (bank by bank, ascending slot order)
+        sel_pieces.clear();
+        size_t bytes = 0;
+        if (!sel_cands.empty()) {
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w    = l.experts[ip];
+                ggml_tensor       * bank = scratch_banks[ip];
+                const size_t expert_size = w->nb[2];
+                for (size_t i = 0; i < sel_cands.size(); ) {
+                    size_t n = 1;
+                    while (i + n < sel_cands.size() && sel_cands[i + n].second == sel_cands[i].second + (int32_t) n) {
+                        n++;
+                    }
+                    const uint8_t * hsrc = (const uint8_t *) w->data + (size_t) sel_cands[i].second * expert_size;
+                    sel_pieces.push_back({ bank, i * expert_size, hsrc, n * expert_size });
+                    bytes += n * expert_size;
+                    i += n;
+                }
+            }
+        }
+
+        scratch_upload_pending = false;
+        scratch_planned_il     = il;
+
+        if (!sel_pieces.empty()) {
+            if (sel_async) {
+                hot_swap_init();
+                hot_swap_sync(/*publish=*/true);
+                if (swap_async_on) {
+                    swap_pieces = sel_pieces;
+                    {
+                        std::lock_guard<std::mutex> lock(swap_mtx);
+                        swap_busy = true;
+                    }
+                    scratch_upload_pending = true;
+                    swap_cv.notify_one();
+                } else {
+                    upload_pinned(backend, sel_pieces, /*count_refill=*/false);
+                }
+            } else {
+                upload_pinned(backend, sel_pieces, /*count_refill=*/false);
+            }
+        }
+
+        sel_layers_run++;
+        sel_pairs_hot    += pairs_hot;
+        sel_pairs_scr    += pairs_scr;
+        sel_pairs_cpu    += pairs_cpu;
+        sel_experts_scr  += sel_cands.size();
+        sel_upload_bytes += bytes;
+
+        stats_prefill.hits   += pairs_hot + pairs_scr;
+        stats_prefill.misses += pairs_cpu;
+        stats_prefill.cpu    += pairs_cpu;
+        stats_prefill.bytes  += bytes;
+
+        if (sel_debug_log && (il == hot_first || il == (int32_t) layers.size() - 2)) {
+            LLAMA_LOG_INFO("selective[il=%d, tok=%lld, hot=%d]: pairs hot=%zu scr=%zu cpu=%zu | scr_exps=%zu (%.1f MiB) cpu_exps=%zu\n",
+                il, (long long) n_tokens, (int) (hot_slots != nullptr),
+                pairs_hot, pairs_scr, pairs_cpu, sel_cands.size(), bytes / 1048576.0, l.cpu_experts.size());
+        }
+
+        const void * hot_src = (hot_slots != nullptr) ? (const void *) hot_slots : (const void *) sel_neg_map.data();
+        ggml_backend_tensor_set_async(backend, dst, hot_src, 0, ggml_nbytes(dst));
+        return true;
+    }
+
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
+        if (!sel_map_of.empty()) {
+            const auto sit = sel_map_of.find(src);
+            if (sit != sel_map_of.end()) {
+                return copy_selective(backend, src, dst, graph, sit->second.first, sit->second.second);
+            }
+        }
         const auto it = layer_of.find(src);
         if (it == layer_of.end()) {
             return false;
@@ -1901,7 +2420,9 @@ struct llama_moe_cache::impl {
 
         const bool is_hot_prefill = reserve != nullptr && n_tokens > 16;
         if (reserve != nullptr) {
-            if (!g.ok) {
+            // defer refilling the compute-buffer LENT tail during prompt prefills (e.g. a small tail ubatch
+            // right before MTP prefill would otherwise refill 1.2 GiB only to be immediately overwritten)
+            if (!g.ok && !g.overlapped && !(is_hot_prefill && g.where == group::LENT)) {
                 refill(backend);
             }
             if (is_hot_prefill) {
@@ -2251,27 +2772,37 @@ struct llama_moe_cache::impl {
             lock.unlock();
 
             const size_t pin_cap = ggml_backend_buffer_get_size(swap_pin.get());
-            uint8_t * pin = (uint8_t *) ggml_backend_buffer_get_base(swap_pin.get());
+            // Use 8 MiB ping-pong halves so PCIe DMA begins within ~0.6 ms instead of waiting to copy 32 MiB
+            const size_t half    = std::min<size_t>(pin_cap / 2, 8u << 20);
+            uint8_t * pin        = (uint8_t *) ggml_backend_buffer_get_base(swap_pin.get());
             std::vector<size_t> offs;
+            int h = 0;
+            bool prev_in_flight = false;
             for (size_t i = 0; i < swap_pieces.size(); ) {
-                if (i > 0) {
-                    ggml_backend_synchronize(swap_backend);
-                }
-                if (swap_pieces[i].size > pin_cap) {
+                if (swap_pieces[i].size > half) {
+                    if (prev_in_flight) {
+                        ggml_backend_synchronize(swap_backend);
+                        prev_in_flight = false;
+                    }
                     ggml_backend_tensor_set_async(swap_backend, swap_pieces[i].bank, swap_pieces[i].src, swap_pieces[i].offs, swap_pieces[i].size);
+                    ggml_backend_synchronize(swap_backend);
                     i++;
                     continue;
                 }
                 size_t j = i;
                 size_t used = 0;
                 offs.clear();
-                while (j < swap_pieces.size() && used + swap_pieces[j].size <= pin_cap) {
+                while (j < swap_pieces.size() && used + swap_pieces[j].size <= half) {
                     offs.push_back(used);
                     used += swap_pieces[j].size;
                     j++;
                 }
+                uint8_t * dst = pin + (size_t) h * half;
                 for (size_t k = i; k < j; ++k) {
-                    memcpy(pin + offs[k - i], swap_pieces[k].src, swap_pieces[k].size);
+                    memcpy(dst + offs[k - i], swap_pieces[k].src, swap_pieces[k].size);
+                }
+                if (prev_in_flight) {
+                    ggml_backend_synchronize(swap_backend);
                 }
                 for (size_t k = i; k < j; ) {
                     size_t m = k + 1;
@@ -2280,9 +2811,11 @@ struct llama_moe_cache::impl {
                         size += swap_pieces[m].size;
                         m++;
                     }
-                    ggml_backend_tensor_set_async(swap_backend, swap_pieces[k].bank, pin + offs[k - i], swap_pieces[k].offs, size);
+                    ggml_backend_tensor_set_async(swap_backend, swap_pieces[k].bank, dst + offs[k - i], swap_pieces[k].offs, size);
                     k = m;
                 }
+                prev_in_flight = true;
+                h ^= 1;
                 i = j;
             }
             ggml_backend_event_record(swap_ev, swap_backend);
@@ -2423,6 +2956,9 @@ struct llama_moe_cache::impl {
                     pieces.push_back({ g.banks[ip], i*size, (const uint8_t *) w->data + g.lru.key_expert(key)*size, size });
                 }
             }
+        }
+        if (pieces.empty()) {
+            return;
         }
         upload_pinned(backend, pieces, /*count_refill=*/true);
         hot_refills++;
@@ -3312,6 +3848,16 @@ struct llama_moe_cache::impl {
         }
         log("ubatch  > 8", stats_large);
         log("prefill >16", stats_prefill);
+        if (sel_layers_run > 0) {
+            const size_t total_pairs = sel_pairs_hot + sel_pairs_scr + sel_pairs_cpu;
+            LLAMA_LOG_INFO("llama_moe_cache: selective prefill: %zu layer passes, avg %.1f scratch experts/layer (%.2f GiB uploaded, wait %.1f ms), "
+                "pairs: hot %.1f%% / scratch %.1f%% / cpu %.1f%%\n",
+                sel_layers_run, (double) sel_experts_scr / sel_layers_run,
+                sel_upload_bytes / 1073741824.0, sel_wait_us / 1000.0,
+                total_pairs > 0 ? 100.0 * sel_pairs_hot / total_pairs : 0.0,
+                total_pairs > 0 ? 100.0 * sel_pairs_scr / total_pairs : 0.0,
+                total_pairs > 0 ? 100.0 * sel_pairs_cpu / total_pairs : 0.0);
+        }
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
@@ -3426,8 +3972,28 @@ void llama_moe_cache::hot_hold(bool hold) {
     pimpl->hot_held = hold;
 }
 
+bool llama_moe_cache::hot_set_scratch(ggml_backend_buffer_t buf, ggml_backend_t owner_backend) {
+    return pimpl->set_scratch(buf, owner_backend);
+}
+
+void llama_moe_cache::hot_release_scratch() {
+    pimpl->release_scratch();
+}
+
+bool llama_moe_cache::hot_selective_batch(uint32_t n_tokens) const {
+    return pimpl->selective_batch(n_tokens);
+}
+
+bool llama_moe_cache::hot_set_scratch_owned(size_t size) {
+    return pimpl->set_scratch_owned(size);
+}
+
 ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
     return pimpl->get_experts(w);
+}
+
+ggml_tensor * llama_moe_cache::get_scratch_experts(const ggml_tensor * w) const {
+    return pimpl->get_scratch_experts(w);
 }
 
 llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
@@ -3438,6 +4004,67 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     bool cpu_part = !layer.weight_before_ffn && g.loras->empty();
     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
         cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
+    }
+
+    if (cpu_part && pimpl->can_selective_prefill(il, selected_experts->ne[1])) {
+        const bool has_hot = pimpl->can_selective_hot(il);
+        bool ops_ok = true;
+        for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
+            if (w == nullptr) {
+                continue;
+            }
+            ggml_tensor * scr_experts = pimpl->get_scratch_experts(w);
+            ggml_tensor * hot_experts = has_hot ? pimpl->get_experts(w) : nullptr;
+            if (scr_experts == nullptr || (has_hot && hot_experts == nullptr)) {
+                ops_ok = false;
+                break;
+            }
+            ggml_tensor * w_s = g.get_weight_scale(w) ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : nullptr;
+            ggml_tensor * x_s = g.get_input_scale(w)  ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : nullptr;
+            ggml_tensor * b   = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, scr_experts->ne[0], w == layer.down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
+            if (!ggml_backend_supports_op(pimpl->backend(il), ggml_mul_mat_id_ext(ctx0, scr_experts, b, selected_experts, w_s, x_s)) ||
+                    (has_hot && !ggml_backend_supports_op(pimpl->backend(il), ggml_mul_mat_id_ext(ctx0, hot_experts, b, selected_experts, w_s, x_s)))) {
+                ops_ok = false;
+                break;
+            }
+        }
+        if (ops_ok) {
+            ggml_tensor * ids = selected_experts;
+            if (!ggml_is_contiguous(ids)) {
+                ids = ggml_cont(ctx0, ids);
+            }
+            ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+
+            ggml_tensor * trigger_map = has_hot ? pimpl->layers[il].sel_hot_map : pimpl->layers[il].sel_nohot_map;
+            ggml_tensor * slots = ggml_get_rows(ctx0, trigger_map, ids);
+            ggml_tensor * scratch_slots = ggml_get_rows(ctx0, pimpl->layers[il].scratch_map, ids);
+            if (ggml_backend_supports_op(pimpl->backend(il), slots) &&
+                    ggml_backend_supports_op(pimpl->backend(il), scratch_slots)) {
+                ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
+                g.cb(slots, has_hot ? "ffn_moe_slots" : "ffn_moe_sel_trigger", il);
+
+                pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
+                if (has_hot) {
+                    pimpl->groups[pimpl->layers[il].ig].looked_up = true;
+                }
+                // expand Split B trigger first so copy() #1 plans and kicks off async scratch H2D before CPU Split C
+                ggml_build_forward_expand(g.gf, slots);
+
+                ggml_tensor * cpu_ids = ggml_get_rows(ctx0, pimpl->layers[il].cpu_map, ids);
+                cpu_ids = ggml_reshape_2d(ctx0, cpu_ids, selected_experts->ne[0], selected_experts->ne[1]);
+
+                ggml_backend_sched_set_tensor_backend(g.sched, scratch_slots, pimpl->backend(il));
+                g.cb(scratch_slots, "ffn_moe_scratch_slots", il);
+                scratch_slots = ggml_reshape_2d(ctx0, scratch_slots, selected_experts->ne[0], selected_experts->ne[1]);
+
+                return {
+                    il,
+                    has_hot ? ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]) : nullptr,
+                    scratch_slots,
+                    cpu_ids,
+                };
+            }
+        }
     }
 
     ggml_tensor * cpu_map  = cpu_part ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
@@ -3490,14 +4117,42 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         cpu_ids = ggml_reshape_2d(ctx0, cpu_ids, selected_experts->ne[0], selected_experts->ne[1]);
     }
 
-    return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), cpu_ids };
+    return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), nullptr, cpu_ids };
 }
 
 ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
         ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const {
+    if (lookup.scratch_slots != nullptr) {
+        // 3-way selective hybrid prefill:
+        //   Split B (GPU): hot bank (if active) + moe_side (shared expert), while async scratch H2D runs on swap_backend
+        //   Split C (CPU): light misses concurrently with async scratch H2D
+        //   Split D (GPU): wait swap_ev, compute heavy misses from scratch bank, merge all branches
+        ggml_tensor * e_hot = nullptr;
+        if (lookup.slots != nullptr) {
+            e_hot = build(cur, selected_experts, lookup.slots, LLAMA_MOE_CACHE_BANK_HOT, user_data);
+            ggml_build_forward_expand(g.gf, e_hot);
+        }
+        for (ggml_tensor * t : g.moe_side) {
+            ggml_build_forward_expand(g.gf, t);
+        }
+
+        GGML_ASSERT(lookup.cpu_ids != nullptr);
+        ggml_tensor * e_cpu = build(cur, selected_experts, lookup.cpu_ids, LLAMA_MOE_CACHE_BANK_HOST, user_data);
+        ggml_build_forward_expand(g.gf, e_cpu);
+
+        ggml_build_forward_expand(g.gf, lookup.scratch_slots);
+        ggml_tensor * e_scr = build(cur, selected_experts, lookup.scratch_slots, LLAMA_MOE_CACHE_BANK_SCRATCH, user_data);
+        ggml_build_forward_expand(g.gf, e_scr);
+
+        ggml_tensor * e_gpu   = e_hot != nullptr ? ggml_add(g.ctx0, e_hot, e_scr) : e_scr;
+        ggml_tensor * experts = ggml_add(g.ctx0, e_gpu, e_cpu);
+        g.cb(experts, "ffn_moe_down_merged", lookup.il);
+        return experts;
+    }
+
     GGML_ASSERT(lookup.slots != nullptr);
 
-    ggml_tensor * experts = build(cur, selected_experts, lookup.slots, true, user_data);
+    ggml_tensor * experts = build(cur, selected_experts, lookup.slots, LLAMA_MOE_CACHE_BANK_HOT, user_data);
     if (lookup.cpu_ids != nullptr) {
         // the cached experts and the misses computed from the host experts, each reads the others as zero
         // the cached experts come first in the graph, so that they are computed while the misses are
@@ -3531,7 +4186,7 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
                 cum += n;
             }
         }
-        experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, lookup.cpu_ids, false, user_data));
+        experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, lookup.cpu_ids, LLAMA_MOE_CACHE_BANK_HOST, user_data));
         g.cb(experts, "ffn_moe_down_merged", lookup.il);
     }
 

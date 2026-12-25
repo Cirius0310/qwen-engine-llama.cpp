@@ -18,10 +18,14 @@
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <queue>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 using json = common_json;
@@ -336,13 +340,113 @@ void handle_media(
         bool allow_private_urls = false);
 
 // process mtmd prompt, return the server_tokens containing both text tokens and media chunks
+// Host-RAM cache for decoded image dimensions and ViT-encoded embeddings, keyed by SHA-256 of raw bytes.
+// Allows skipping stbi_load + bicubic resize + ViT encode on cached history images, retries, and compactions.
+struct server_mtmd_cache_entry {
+    std::string        id;
+    uint32_t           orig_nx  = 0;
+    uint32_t           orig_ny  = 0;
+    size_t             n_tokens = 0;
+    std::vector<float> embd;
+};
+
+using server_mtmd_embd_pins = std::unordered_map<std::string, std::shared_ptr<const server_mtmd_cache_entry>>;
+
+struct server_mtmd_embd_cache {
+    bool is_enabled = true;
+    size_t max_entries = 32;
+    size_t max_bytes   = 512ull * 1024 * 1024;
+    size_t cur_bytes   = 0;
+
+    mutable std::mutex mtx;
+    std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> dims; // id -> (orig_nx, orig_ny)
+    std::list<std::string> lru;
+    struct slot_t {
+        std::shared_ptr<const server_mtmd_cache_entry> entry;
+        std::list<std::string>::iterator               it;
+    };
+    std::unordered_map<std::string, slot_t> embds;
+
+    server_mtmd_embd_cache() {
+        const char * env = std::getenv("LLAMA_MTMD_CACHE");
+        if (env != nullptr && atoi(env) == 0) {
+            is_enabled = false;
+        }
+    }
+
+    bool enabled() const { return is_enabled; }
+
+    void put_dims(const std::string & id, uint32_t nx, uint32_t ny) {
+        if (!is_enabled || id.empty() || nx == 0 || ny == 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mtx);
+        if (dims.size() >= 1024 && dims.find(id) == dims.end()) {
+            dims.erase(dims.begin());
+        }
+        dims[id] = { nx, ny };
+    }
+
+    std::shared_ptr<const server_mtmd_cache_entry> get_embd(const std::string & id) {
+        if (!is_enabled || id.empty()) {
+            return nullptr;
+        }
+        std::lock_guard<std::mutex> lock(mtx);
+        auto it = embds.find(id);
+        if (it == embds.end()) {
+            return nullptr;
+        }
+        lru.splice(lru.begin(), lru, it->second.it);
+        return it->second.entry;
+    }
+
+    void put_embd(const std::string & id, size_t n_tokens, const float * data, size_t n_floats) {
+        if (!is_enabled || id.empty() || data == nullptr || n_floats == 0) {
+            return;
+        }
+        const size_t bytes = n_floats * sizeof(float);
+        if (bytes > max_bytes) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mtx);
+        auto dit = dims.find(id);
+        if (dit == dims.end()) {
+            return;
+        }
+        if (auto existing = embds.find(id); existing != embds.end()) {
+            lru.splice(lru.begin(), lru, existing->second.it);
+            return;
+        }
+        while ((embds.size() >= max_entries || cur_bytes + bytes > max_bytes) && !lru.empty()) {
+            const std::string & victim = lru.back();
+            if (auto vit = embds.find(victim); vit != embds.end()) {
+                cur_bytes -= vit->second.entry->embd.size() * sizeof(float);
+                embds.erase(vit);
+            }
+            lru.pop_back();
+        }
+        auto entry = std::make_shared<server_mtmd_cache_entry>();
+        entry->id       = id;
+        entry->orig_nx  = dit->second.first;
+        entry->orig_ny  = dit->second.second;
+        entry->n_tokens = n_tokens;
+        entry->embd.assign(data, data + n_floats);
+
+        lru.push_front(id);
+        embds.emplace(id, slot_t{ std::move(entry), lru.begin() });
+        cur_bytes += bytes;
+    }
+};
+
 // if is_placeholder is true, the media chunk will be treated as placeholder for counting tokens; the output tokens are not usable for actual inference (e.g. for submitting a task to server_queue)
 server_tokens process_mtmd_prompt(
                                         mtmd_context * mctx,
                                         const std::string & prompt,
                                         const std::vector<raw_buffer> & files,
                                          const mtmd_helper_init_opt & init_opt,
-                                          bool is_placeholder = false);
+                                          bool is_placeholder = false,
+                                          server_mtmd_embd_cache * embd_cache = nullptr,
+                                          server_mtmd_embd_pins  * embd_pins  = nullptr);
 
 // same as process_mtmd_prompt(), but takes the prompt of the chat session
 // only the session's media marker is replaced by files, other markers are normal text
@@ -351,7 +455,9 @@ server_tokens process_mtmd_chat_prompt(
         const common_chat_session & session,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
-        bool is_placeholder = false);
+        bool is_placeholder = false,
+        server_mtmd_embd_cache * embd_cache = nullptr,
+        server_mtmd_embd_pins  * embd_pins  = nullptr);
 
 // decode one media url (http/file/data-uri) into out_files; throws on failure
 void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);

@@ -1,5 +1,6 @@
 #include "binbcast.cuh"
 #include "convert.cuh"
+#include "unary.cuh"
 #include <cstdint>
 #include <utility>
 
@@ -594,5 +595,171 @@ void ggml_cuda_op_repeat_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         } break;
         default:
             GGML_ASSERT(false);
+    }
+}
+
+// Fused 1D-bias add + GELU (with optional F32 -> BF16 cast) and 1D-bias add + residual add.
+static constexpr int CUDA_ADD_FUSED_BLOCK_SIZE = 256;
+struct alignas(8) binbcast_bf16x4 {
+    nv_bfloat16 v[4];
+};
+
+template <typename dst_t>
+static __global__ void k_add_bias_gelu_f32_vec4(
+        const float4 * __restrict__ x,
+        const float4 * __restrict__ bias,
+        dst_t * __restrict__ dst,
+        const int64_t ne0_v4,
+        const int64_t total_v4) {
+    ggml_cuda_pdl_lc();
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_v4) {
+        return;
+    }
+    const int64_t i0 = idx % ne0_v4;
+    ggml_cuda_pdl_sync();
+    const float4 xv = x[idx];
+    const float4 bv = bias[i0];
+    const float r0 = ggml_cuda_op_gelu_single(xv.x + bv.x);
+    const float r1 = ggml_cuda_op_gelu_single(xv.y + bv.y);
+    const float r2 = ggml_cuda_op_gelu_single(xv.z + bv.z);
+    const float r3 = ggml_cuda_op_gelu_single(xv.w + bv.w);
+    if constexpr (std::is_same_v<dst_t, float>) {
+        ((float4 *) dst)[idx] = make_float4(r0, r1, r2, r3);
+    } else {
+        binbcast_bf16x4 out;
+        out.v[0] = ggml_cuda_cast<nv_bfloat16>(r0);
+        out.v[1] = ggml_cuda_cast<nv_bfloat16>(r1);
+        out.v[2] = ggml_cuda_cast<nv_bfloat16>(r2);
+        out.v[3] = ggml_cuda_cast<nv_bfloat16>(r3);
+        ((binbcast_bf16x4 *) dst)[idx] = out;
+    }
+}
+
+template <typename dst_t>
+static __global__ void k_add_bias_gelu_f32_scalar(
+        const float * __restrict__ x,
+        const float * __restrict__ bias,
+        dst_t * __restrict__ dst,
+        const int64_t ne0,
+        const int64_t total) {
+    ggml_cuda_pdl_lc();
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t i0 = idx % ne0;
+    ggml_cuda_pdl_sync();
+    const float r = ggml_cuda_op_gelu_single(x[idx] + bias[i0]);
+    dst[idx] = ggml_cuda_cast<dst_t>(r);
+}
+
+void ggml_cuda_op_add_bias_gelu(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * bias, ggml_tensor * dst) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && bias->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16);
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(bias) && ggml_is_contiguous(dst));
+
+    const int64_t ne0   = x->ne[0];
+    const int64_t total = ggml_nelements(x);
+    cudaStream_t stream = ctx.stream();
+
+    const size_t dst_align = dst->type == GGML_TYPE_BF16 ? 8 : 16;
+    const bool vec4_ok = (ne0 % 4) == 0 &&
+                         ((uintptr_t) x->data % 16) == 0 &&
+                         ((uintptr_t) bias->data % 16) == 0 &&
+                         ((uintptr_t) dst->data % dst_align) == 0;
+
+    if (vec4_ok) {
+        const int64_t ne0_v4   = ne0 / 4;
+        const int64_t total_v4 = total / 4;
+        const int64_t nblocks  = (total_v4 + CUDA_ADD_FUSED_BLOCK_SIZE - 1) / CUDA_ADD_FUSED_BLOCK_SIZE;
+        const ggml_cuda_kernel_launch_params lp((dim3) nblocks, CUDA_ADD_FUSED_BLOCK_SIZE, 0, stream);
+        if (dst->type == GGML_TYPE_F32) {
+            ggml_cuda_kernel_launch(k_add_bias_gelu_f32_vec4<float>, lp,
+                (const float4 *) x->data, (const float4 *) bias->data, (float *) dst->data, ne0_v4, total_v4);
+        } else {
+            ggml_cuda_kernel_launch(k_add_bias_gelu_f32_vec4<nv_bfloat16>, lp,
+                (const float4 *) x->data, (const float4 *) bias->data, (nv_bfloat16 *) dst->data, ne0_v4, total_v4);
+        }
+    } else {
+        const int64_t nblocks = (total + CUDA_ADD_FUSED_BLOCK_SIZE - 1) / CUDA_ADD_FUSED_BLOCK_SIZE;
+        const ggml_cuda_kernel_launch_params lp((dim3) nblocks, CUDA_ADD_FUSED_BLOCK_SIZE, 0, stream);
+        if (dst->type == GGML_TYPE_F32) {
+            ggml_cuda_kernel_launch(k_add_bias_gelu_f32_scalar<float>, lp,
+                (const float *) x->data, (const float *) bias->data, (float *) dst->data, ne0, total);
+        } else {
+            ggml_cuda_kernel_launch(k_add_bias_gelu_f32_scalar<nv_bfloat16>, lp,
+                (const float *) x->data, (const float *) bias->data, (nv_bfloat16 *) dst->data, ne0, total);
+        }
+    }
+}
+
+static __global__ void k_add_bias_res_f32_vec4(
+        const float4 * __restrict__ x,
+        const float4 * __restrict__ bias,
+        const float4 * __restrict__ res,
+        float4 * __restrict__ dst,
+        const int64_t ne0_v4,
+        const int64_t total_v4) {
+    ggml_cuda_pdl_lc();
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_v4) {
+        return;
+    }
+    const int64_t i0 = idx % ne0_v4;
+    ggml_cuda_pdl_sync();
+    const float4 xv = x[idx];
+    const float4 bv = bias[i0];
+    const float4 rv = res[idx];
+    dst[idx] = make_float4(
+        (xv.x + bv.x) + rv.x,
+        (xv.y + bv.y) + rv.y,
+        (xv.z + bv.z) + rv.z,
+        (xv.w + bv.w) + rv.w);
+}
+
+static __global__ void k_add_bias_res_f32_scalar(
+        const float * __restrict__ x,
+        const float * __restrict__ bias,
+        const float * __restrict__ res,
+        float * __restrict__ dst,
+        const int64_t ne0,
+        const int64_t total) {
+    ggml_cuda_pdl_lc();
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t i0 = idx % ne0;
+    ggml_cuda_pdl_sync();
+    dst[idx] = (x[idx] + bias[i0]) + res[idx];
+}
+
+void ggml_cuda_op_add_bias_res(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * bias, const ggml_tensor * res, ggml_tensor * dst) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && bias->type == GGML_TYPE_F32 && res->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(bias) && ggml_is_contiguous(res) && ggml_is_contiguous(dst));
+
+    const int64_t ne0   = x->ne[0];
+    const int64_t total = ggml_nelements(x);
+    cudaStream_t stream = ctx.stream();
+
+    const bool vec4_ok = (ne0 % 4) == 0 &&
+                         ((uintptr_t) x->data % 16) == 0 &&
+                         ((uintptr_t) bias->data % 16) == 0 &&
+                         ((uintptr_t) res->data % 16) == 0 &&
+                         ((uintptr_t) dst->data % 16) == 0;
+
+    if (vec4_ok) {
+        const int64_t ne0_v4   = ne0 / 4;
+        const int64_t total_v4 = total / 4;
+        const int64_t nblocks  = (total_v4 + CUDA_ADD_FUSED_BLOCK_SIZE - 1) / CUDA_ADD_FUSED_BLOCK_SIZE;
+        const ggml_cuda_kernel_launch_params lp((dim3) nblocks, CUDA_ADD_FUSED_BLOCK_SIZE, 0, stream);
+        ggml_cuda_kernel_launch(k_add_bias_res_f32_vec4, lp,
+            (const float4 *) x->data, (const float4 *) bias->data, (const float4 *) res->data, (float4 *) dst->data, ne0_v4, total_v4);
+    } else {
+        const int64_t nblocks = (total + CUDA_ADD_FUSED_BLOCK_SIZE - 1) / CUDA_ADD_FUSED_BLOCK_SIZE;
+        const ggml_cuda_kernel_launch_params lp((dim3) nblocks, CUDA_ADD_FUSED_BLOCK_SIZE, 0, stream);
+        ggml_cuda_kernel_launch(k_add_bias_res_f32_scalar, lp,
+            (const float *) x->data, (const float *) bias->data, (const float *) res->data, (float *) dst->data, ne0, total);
     }
 }

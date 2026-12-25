@@ -4692,6 +4692,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     return false;
             }
         case GGML_OP_GLU:
+            if (op->src[2] != nullptr) {
+                return false;
+            }
             switch (ggml_get_glu_op(op)) {
                 case GGML_GLU_OP_REGLU:
                 case GGML_GLU_OP_GEGLU:

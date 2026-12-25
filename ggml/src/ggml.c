@@ -3108,6 +3108,18 @@ struct ggml_tensor * ggml_swiglu_split(
     return ggml_glu_impl(ctx, a, b, GGML_GLU_OP_SWIGLU, false);
 }
 
+struct ggml_tensor * ggml_swiglu_split_id(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * ids) {
+    GGML_ASSERT(ids != NULL && ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(ids->ne[0] == a->ne[1] && ids->ne[1] == a->ne[2]);
+    struct ggml_tensor * result = ggml_glu_impl(ctx, a, b, GGML_GLU_OP_SWIGLU, false);
+    result->src[2] = ids;
+    return result;
+}
+
 // ggml_geglu_erf
 
 struct ggml_tensor * ggml_geglu_erf(
@@ -3552,6 +3564,13 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
     }
 
     return result;
+}
+
+void ggml_mul_mat_id_set_skip_zero(
+        struct ggml_tensor * a,
+        bool                 skip_zero) {
+    GGML_ASSERT(a != NULL && a->op == GGML_OP_MUL_MAT_ID);
+    ggml_set_op_params_i32(a, 15, skip_zero ? 1 : 0);
 }
 
 // ggml_out_prod

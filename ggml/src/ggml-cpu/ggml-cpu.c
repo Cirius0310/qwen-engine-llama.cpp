@@ -1905,8 +1905,8 @@ static void ggml_compute_forward_mul_mat_id(
         }
     }
 
-    // zero skipped (-1) output rows in parallel across all threads
-    {
+    // zero skipped (-1) output rows in parallel across all threads (omitted when consumer also skips ids < 0)
+    if (ggml_get_op_params_i32(dst, 15) == 0) {
         const int64_t nr_ids = ids->ne[1] * n_ids;
         for (int64_t ir = ith; ir < nr_ids; ir += nth) {
             const int64_t iid1 = ir / n_ids;

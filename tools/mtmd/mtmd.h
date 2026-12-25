@@ -614,6 +614,10 @@ MTMD_API int32_t mtmd_gen_audio_process(mtmd_context * ctx,
                                 const struct mtmd_gen_inp * inp,
                                 struct mtmd_gen_out * out);
 
+// return the device compute buffer that is idle between encoder calls (or NULL if unavailable)
+// callers borrowing it must synchronize their own device work before calling any mtmd_encode* function
+MTMD_API ggml_backend_buffer_t mtmd_get_device_scratch_buffer(struct mtmd_context * ctx, ggml_backend_t * out_backend);
+
 /////////////////////////////////////////
 
 // test function, to be used in test-mtmd-c-api.c

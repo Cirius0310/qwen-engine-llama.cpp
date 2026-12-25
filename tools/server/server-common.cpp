@@ -361,64 +361,72 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
 }
 
 //
-// base64 utils (TODO: use the base64::decode from base64.hpp)
+// base64 utils: fast 256-entry LUT decode with pre-reserved output buffer
 //
 
-static const std::string base64_chars =
-             "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-             "abcdefghijklmnopqrstuvwxyz"
-             "0123456789+/";
+static inline raw_buffer base64_decode(std::string_view encoded_string) {
+    static constexpr int8_t b64_lut[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    };
 
-static inline bool is_base64(uint8_t c) {
-    return (isalnum(c) || (c == '+') || (c == '/'));
-}
-
-static inline raw_buffer base64_decode(const std::string & encoded_string) {
-    int i = 0;
-    int j = 0;
-    int in_ = 0;
-
-    int in_len = encoded_string.size();
-
-    uint8_t char_array_4[4];
-    uint8_t char_array_3[3];
-
+    const size_t in_len = encoded_string.size();
     raw_buffer ret;
+    ret.reserve((in_len / 4) * 3 + 3);
 
-    while (in_len-- && (encoded_string[in_] != '=') && is_base64(encoded_string[in_])) {
-        char_array_4[i++] = encoded_string[in_]; in_++;
+    const uint8_t * p = reinterpret_cast<const uint8_t *>(encoded_string.data());
+    size_t idx = 0;
+
+    // fast bulk 4-byte loop
+    while (idx + 4 <= in_len) {
+        const int8_t a = b64_lut[p[idx + 0]];
+        const int8_t b = b64_lut[p[idx + 1]];
+        const int8_t c = b64_lut[p[idx + 2]];
+        const int8_t d = b64_lut[p[idx + 3]];
+        if ((a | b | c | d) < 0) {
+            break;
+        }
+        ret.push_back((uint8_t) ((a << 2) | (b >> 4)));
+        ret.push_back((uint8_t) (((b & 0x0f) << 4) | (c >> 2)));
+        ret.push_back((uint8_t) (((c & 0x03) << 6) | d));
+        idx += 4;
+    }
+
+    // tail / padding / stop at first non-base64 char (matches original semantics)
+    uint8_t quad[4] = { 0, 0, 0, 0 };
+    int i = 0;
+    while (idx < in_len && p[idx] != '=') {
+        const int8_t v = b64_lut[p[idx]];
+        if (v < 0) {
+            break;
+        }
+        quad[i++] = (uint8_t) v;
+        ++idx;
         if (i == 4) {
-            for (i = 0; i < 4; i++) {
-                char_array_4[i] = base64_chars.find(char_array_4[i]);
-            }
-
-            char_array_3[0] = ((char_array_4[0]      ) << 2) + ((char_array_4[1] & 0x30) >> 4);
-            char_array_3[1] = ((char_array_4[1] & 0xf) << 4) + ((char_array_4[2] & 0x3c) >> 2);
-            char_array_3[2] = ((char_array_4[2] & 0x3) << 6) +   char_array_4[3];
-
-            for (i = 0; (i < 3); i++) {
-                ret.push_back(char_array_3[i]);
-            }
-
+            ret.push_back((uint8_t) ((quad[0] << 2) | (quad[1] >> 4)));
+            ret.push_back((uint8_t) (((quad[1] & 0x0f) << 4) | (quad[2] >> 2)));
+            ret.push_back((uint8_t) (((quad[2] & 0x03) << 6) | quad[3]));
             i = 0;
         }
     }
-
-    if (i) {
-        for (j = i; j < 4; j++) {
-            char_array_4[j] = 0;
-        }
-
-        for (j = 0; j < 4; j++) {
-            char_array_4[j] = base64_chars.find(char_array_4[j]);
-        }
-
-        char_array_3[0] = ((char_array_4[0]      ) << 2) + ((char_array_4[1] & 0x30) >> 4);
-        char_array_3[1] = ((char_array_4[1] & 0xf) << 4) + ((char_array_4[2] & 0x3c) >> 2);
-        char_array_3[2] = ((char_array_4[2] & 0x3) << 6) +   char_array_4[3];
-
-        for (j = 0; j < i - 1; j++) {
-            ret.push_back(char_array_3[j]);
+    if (i >= 2) {
+        ret.push_back((uint8_t) ((quad[0] << 2) | (quad[1] >> 4)));
+        if (i >= 3) {
+            ret.push_back((uint8_t) (((quad[1] & 0x0f) << 4) | (quad[2] >> 2)));
         }
     }
 
@@ -1156,11 +1164,37 @@ static void load_mtmd_bitmaps(
         const mtmd_helper_init_opt & init_opt,
         bool is_placeholder,
         mtmd::bitmaps & bitmaps,
-        std::vector<mtmd_helper::video_ptr> & videos) {
+        std::vector<mtmd_helper::video_ptr> & videos,
+        server_mtmd_embd_cache * embd_cache = nullptr,
+        server_mtmd_embd_pins  * embd_pins  = nullptr) {
     for (auto & file : files) {
+        if (!is_placeholder && embd_cache != nullptr && embd_cache->enabled() && embd_pins != nullptr) {
+            char hex[65] = {};
+            mtmd_helper_sha256_hex(file.data(), file.size(), hex);
+            std::string id(hex);
+            if (auto cached = embd_cache->get_embd(id)) {
+                // Skip stbi_load + bicubic resize + normalize completely:
+                // placeholder bitmap computes identical token grid & M-RoPE positions,
+                // and pinned cached embeddings guarantee zero-cost encode if KV misses.
+                mtmd_bitmap * bmp = mtmd_bitmap_init(cached->orig_nx, cached->orig_ny, nullptr);
+                if (bmp != nullptr) {
+                    mtmd_bitmap_set_id(bmp, id.c_str());
+                    (*embd_pins)[id] = std::move(cached);
+                    bitmaps.entries.emplace_back(bmp);
+                    continue;
+                }
+            }
+        }
         auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder, init_opt);
         if (!out.bitmap) {
             throw std::runtime_error("Failed to load image or audio file");
+        }
+        if (!is_placeholder && embd_cache != nullptr && embd_cache->enabled() &&
+                !mtmd_bitmap_is_audio(out.bitmap) && !out.video_ctx) {
+            const char * id = mtmd_bitmap_get_id(out.bitmap);
+            if (id != nullptr && *id != '\0') {
+                embd_cache->put_dims(id, mtmd_bitmap_get_nx(out.bitmap), mtmd_bitmap_get_ny(out.bitmap));
+            }
         }
         bitmaps.entries.emplace_back(out.bitmap);
         if (out.video_ctx) {
@@ -1174,7 +1208,9 @@ server_tokens process_mtmd_chat_prompt(
         const common_chat_session & session,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
-        bool is_placeholder) {
+        bool is_placeholder,
+        server_mtmd_embd_cache * embd_cache,
+        server_mtmd_embd_pins  * embd_pins) {
     const std::string text = session.prompt().str();
     const std::string & marker = session.media_marker();
 
@@ -1208,7 +1244,7 @@ server_tokens process_mtmd_chat_prompt(
     // these will be freed upon going out of scope
     mtmd::bitmaps bitmaps;
     std::vector<mtmd_helper::video_ptr> videos;
-    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
+    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos, embd_cache, embd_pins);
 
     std::vector<mtmd_input_text> texts(segs.size());
     std::vector<mtmd_input_part> parts(segs.size());
@@ -1236,11 +1272,13 @@ server_tokens process_mtmd_prompt(
         const std::string & prompt,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
-        bool is_placeholder) {
+        bool is_placeholder,
+        server_mtmd_embd_cache * embd_cache,
+        server_mtmd_embd_pins  * embd_pins) {
     // these will be freed upon going out of scope
     mtmd::bitmaps bitmaps;
     std::vector<mtmd_helper::video_ptr> videos;
-    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
+    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos, embd_cache, embd_pins);
     // process prompt
     std::vector<server_tokens> inputs;
     // multimodal
@@ -1294,7 +1332,7 @@ server_tokens tokenize_input_subprompt(const llama_vocab * vocab, mtmd_context *
             // JSON object with prompt and multimodal key.
             std::vector<raw_buffer> files;
             for (const auto & entry : json_prompt.at(JSON_MTMD_DATA_KEY)) {
-                files.push_back(base64_decode(entry));
+                files.push_back(base64_decode(entry.get<std::string>()));
             }
             return process_mtmd_prompt(mctx, json_prompt.at(JSON_STRING_PROMPT_KEY), files, init_opt);
         } else {
@@ -1464,20 +1502,21 @@ void handle_media(
         out_files.push_back(data);
 
     } else if (string_starts_with(url, "data:")) {
-        // try to decode base64 image, video, or audio
-        std::vector<std::string> parts = string_split<std::string>(url, /*separator*/ ',');
-        if (parts.size() != 2) {
+        // try to decode base64 image, video, or audio without copying the full multi-MB payload
+        const size_t comma = url.find(',');
+        if (comma == std::string::npos || url.find(',', comma + 1) != std::string::npos) {
             throw std::invalid_argument("Invalid uri-encoded base64 value");
-        } else if (!string_starts_with(parts[0], "data:image/")
-                && !string_starts_with(parts[0], "data:video/")
-                && !string_starts_with(parts[0], "data:audio/")) {
-            throw std::invalid_argument("Invalid uri format: " + parts[0]);
-        } else if (!string_ends_with(parts[0], "base64")) {
+        }
+        const std::string header = url.substr(0, comma);
+        if (!string_starts_with(header, "data:image/")
+                && !string_starts_with(header, "data:video/")
+                && !string_starts_with(header, "data:audio/")) {
+            throw std::invalid_argument("Invalid uri format: " + header);
+        } else if (!string_ends_with(header, "base64")) {
             throw std::invalid_argument("uri must be base64 encoded");
         } else {
-            auto base64_data = parts[1];
-            auto decoded_data = base64_decode(base64_data);
-            out_files.push_back(decoded_data);
+            std::string_view base64_data(url.data() + comma + 1, url.size() - (comma + 1));
+            out_files.push_back(base64_decode(base64_data));
         }
 
     } else {

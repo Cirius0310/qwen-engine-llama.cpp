@@ -20,16 +20,23 @@ struct llama_moe_cache_layer {
     bool          weight_before_ffn; // the router weights scale the expert input
 };
 
-// the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
-struct llama_moe_cache_lookup {
-    int32_t       il      = -1;
-    ggml_tensor * slots   = nullptr; // [n_expert_used, n_tokens] slots of the selected experts in the MoE cache, nullptr if the layer does not read the cache
-    ggml_tensor * cpu_ids = nullptr; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
+enum llama_moe_cache_bank {
+    LLAMA_MOE_CACHE_BANK_HOST    = 0,
+    LLAMA_MOE_CACHE_BANK_HOT     = 1,
+    LLAMA_MOE_CACHE_BANK_SCRATCH = 2,
 };
 
-// builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]
+// the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
+struct llama_moe_cache_lookup {
+    int32_t       il            = -1;
+    ggml_tensor * slots         = nullptr; // [n_expert_used, n_tokens] slots in the hot cache bank, or nullptr
+    ggml_tensor * scratch_slots = nullptr; // [n_expert_used, n_tokens] slots in the temporary scratch bank (selective prefill), or nullptr
+    ggml_tensor * cpu_ids       = nullptr; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
+};
+
+// builds the experts selected by mm_ids up to the down projection, from the selected bank: [n_embd, n_expert_used, n_tokens]
 // cur is the expert input and ids are the selected experts, for the biases and scales (see llm_graph_context::build_moe_ffn)
-using llama_moe_cache_build_experts_t = ggml_tensor * (*)(ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data);
+using llama_moe_cache_build_experts_t = ggml_tensor * (*)(ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, llama_moe_cache_bank bank, void * user_data);
 
 enum llama_moe_cache_scale {
     LLAMA_MOE_CACHE_SCALE_WEIGHT,
@@ -90,8 +97,20 @@ public:
     bool   hot_state_set(const uint8_t * src, size_t size);
     bool   hot_counts_save_file() const;
 
+    // hot mode: borrow an idle external device buffer (e.g. mtmd's compute buffer) as a per-layer temporary scratch
+    // bank for selective hybrid prefill (hot GPU + heavy-miss scratch GPU + light-miss CPU); pass buf == nullptr to detach
+    bool hot_set_scratch(ggml_backend_buffer_t buf, ggml_backend_t owner_backend);
+    // hot mode: synchronize any pending scratch uploads/compute before the owner reuses its buffer
+    void hot_release_scratch();
+    // hot mode: true if selective hybrid prefill should handle a prompt batch of n_tokens tokens (instead of layer-major)
+    bool hot_selective_batch(uint32_t n_tokens) const;
+    // hot mode (test only): allocate an internal device scratch buffer of size bytes for perplexity/KLD testing
+    bool hot_set_scratch_owned(size_t size);
+
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;
+    // the experts of w in the temporary scratch bank, nullptr if no scratch bank is attached
+    ggml_tensor * get_scratch_experts(const ggml_tensor * w) const;
 
     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
 

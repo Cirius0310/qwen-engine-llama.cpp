@@ -10,3 +10,6 @@ void ggml_cuda_op_repeat_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 void ggml_cuda_op_fused_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int n_fuse);
 void ggml_cuda_op_fused_mul(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int n_fuse);
+
+void ggml_cuda_op_add_bias_gelu(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * bias, ggml_tensor * dst);
+void ggml_cuda_op_add_bias_res(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * bias, const ggml_tensor * res, ggml_tensor * dst);

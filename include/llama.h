@@ -1798,6 +1798,13 @@ extern "C" {
     // size 0: only whether ctx has a hot cache that can take more memory
     LLAMA_API bool llama_hot_cache_extend(struct llama_context * ctx, size_t size);
 
+    // lend an idle external device buffer (e.g. mtmd compute buffer) to the hot-expert cache as a temporary scratch bank
+    // for per-expert selective hybrid prefill; pass buf == NULL to detach
+    LLAMA_API bool llama_hot_cache_set_scratch(struct llama_context * ctx, ggml_backend_buffer_t buf, ggml_backend_t owner_backend);
+
+    // wait for any in-flight scratch operations on ctx before the owner reuses the lent scratch buffer
+    LLAMA_API void llama_hot_cache_release_scratch(struct llama_context * ctx);
+
     // serialize/restore hot-expert frequency counts across server restarts (~40 KiB)
     // dst == NULL returns required size (0 if no hot cache or no counts yet)
     LLAMA_API size_t llama_hot_cache_get_state(struct llama_context * ctx, uint8_t * dst, size_t size);

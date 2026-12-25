@@ -182,8 +182,9 @@ struct server_task {
     int32_t n_tokens_shared = 0;
 
     // used by SERVER_TASK_TYPE_INFERENCE
-    task_params   params;
-    server_tokens tokens;
+    task_params                   params;
+    server_tokens                 tokens;
+    mutable server_mtmd_embd_pins mtmd_embd_pins;
 
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context

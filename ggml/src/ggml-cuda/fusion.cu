@@ -2757,6 +2757,74 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    // Fused 1D-bias add + GELU (+ optional F32->BF16 cast) and 1D-bias add + residual add
+    if (node->op == GGML_OP_ADD &&
+            node->type == GGML_TYPE_F32 &&
+            node->src[0]->type == GGML_TYPE_F32 &&
+            node->src[1]->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node->src[1]) &&
+            node->src[1]->ne[0] == node->src[0]->ne[0] &&
+            node->src[1]->ne[1] == 1 && node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1) {
+        const ggml_tensor * x    = node->src[0];
+        const ggml_tensor * bias = node->src[1];
+        auto ranges_overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+            const uintptr_t as = (uintptr_t) a->data;
+            const uintptr_t ae = as + ggml_nbytes(a);
+            const uintptr_t bs = (uintptr_t) b->data;
+            const uintptr_t be = bs + ggml_nbytes(b);
+            return (bs <= as && as < be) || (as <= bs && bs < ae);
+        };
+
+        // ADD(x, bias) -> GELU -> CAST(BF16)
+        if (i + 2 < cgraph->n_nodes &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_CPY }, { i + 2 })) {
+            const ggml_tensor * gelu = cgraph->nodes[i + 1];
+            ggml_tensor *       cpy  = cgraph->nodes[i + 2];
+            if (ggml_get_unary_op(gelu) == GGML_UNARY_OP_GELU &&
+                    gelu->src[0] == node &&
+                    cpy->src[0] == gelu && cpy->src[1] == cpy &&
+                    cpy->type == GGML_TYPE_BF16 &&
+                    ggml_are_same_shape(x, cpy) && ggml_is_contiguous(cpy) &&
+                    !ranges_overlap(cpy, x) && !ranges_overlap(cpy, bias)) {
+                ggml_cuda_op_add_bias_gelu(*cuda_ctx, x, bias, cpy);
+                return 2;
+            }
+        }
+
+        // ADD(x, bias) -> GELU (safe in-place when gelu->data == x->data)
+        if (i + 1 < cgraph->n_nodes &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY }, { i + 1 })) {
+            ggml_tensor * gelu = cgraph->nodes[i + 1];
+            if (ggml_get_unary_op(gelu) == GGML_UNARY_OP_GELU &&
+                    gelu->src[0] == node &&
+                    gelu->type == GGML_TYPE_F32 &&
+                    ggml_are_same_shape(x, gelu) && ggml_is_contiguous(gelu) &&
+                    (gelu->data == x->data || !ranges_overlap(gelu, x)) &&
+                    !ranges_overlap(gelu, bias)) {
+                ggml_cuda_op_add_bias_gelu(*cuda_ctx, x, bias, gelu);
+                return 1;
+            }
+        }
+
+        // ADD(x, bias) -> ADD(res) (either operand order; safe in-place when dst->data == x->data or res->data)
+        if (i + 1 < cgraph->n_nodes &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_ADD, GGML_OP_ADD }, { i + 1 })) {
+            ggml_tensor * add1 = cgraph->nodes[i + 1];
+            const ggml_tensor * res = (add1->src[0] == node) ? add1->src[1] :
+                                      (add1->src[1] == node) ? add1->src[0] : nullptr;
+            if (res != nullptr && res != node &&
+                    res->type == GGML_TYPE_F32 && add1->type == GGML_TYPE_F32 &&
+                    ggml_are_same_shape(x, res) && ggml_are_same_shape(x, add1) &&
+                    ggml_is_contiguous(res) && ggml_is_contiguous(add1) &&
+                    (add1->data == x->data   || !ranges_overlap(add1, x)) &&
+                    (add1->data == res->data || !ranges_overlap(add1, res)) &&
+                    !ranges_overlap(add1, bias)) {
+                ggml_cuda_op_add_bias_res(*cuda_ctx, x, bias, res, add1);
+                return 1;
+            }
+        }
+    }
+
     // multi-(add or mul)
     if (node->op == GGML_OP_ADD || node->op == GGML_OP_MUL) {
         int     n_fuse = 0;

@@ -594,7 +594,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     graph(params, no_build{}) {
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
-    ASSERT_EMBD_OR_TOKEN(ubatch);
 
     const int64_t hc = hparams.dsv4_hc_mult;
     GGML_ASSERT(hparams.n_embd_out() == (uint32_t) (n_embd*hc) && "qwen4exp MTP hidden width mismatch");
@@ -607,21 +606,33 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd_out());
 
-    inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
-    ggml_set_input(inp->tokens);
-
-    inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_inp(), n_tokens);
-    ggml_set_input(inp->embd);
-
-    inp->h = build_inp_embd_state(inp.get(), hparams.n_embd_out());
-
     ggml_tensor * tok_embd;
-    if (ubatch.token) {
+    if (ubatch.is_mixed()) {
+        int64_t n_tok_rows = 0;
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            n_tok_rows += !ubatch.type[i];
+        }
+        inp->mixed_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tok_rows);
+        ggml_set_input(inp->mixed_tokens);
+        inp->mixed_slots = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tok_rows);
+        ggml_set_input(inp->mixed_slots);
+        inp->mixed_embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_inp(), n_tokens);
+        ggml_set_input(inp->mixed_embd);
+
+        ggml_tensor * embd_tok = ggml_get_rows(ctx0, model.tok_embd, inp->mixed_tokens);
+        tok_embd = ggml_set_rows(ctx0, ggml_dup(ctx0, inp->mixed_embd), embd_tok, inp->mixed_slots);
+    } else if (ubatch.token) {
+        inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(inp->tokens);
         tok_embd = ggml_get_rows(ctx0, model.tok_embd, inp->tokens);
     } else {
+        inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_inp(), n_tokens);
+        ggml_set_input(inp->embd);
         tok_embd = inp->embd;
     }
     cb(tok_embd, "mtp_tok_embd", il);
+
+    inp->h = build_inp_embd_state(inp.get(), hparams.n_embd_out());
 
     ggml_tensor * h = inp->h;
 

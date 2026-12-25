@@ -1196,6 +1196,13 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 
+    // swiglu_split masked by MoE expert ids [ne1, ne2]: skips rows where ids[i1, i2] < 0 (CPU-only)
+    GGML_API struct ggml_tensor * ggml_swiglu_split_id(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids);
+
     GGML_API struct ggml_tensor * ggml_geglu_erf_split(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
@@ -1362,6 +1369,11 @@ extern "C" {
             struct ggml_tensor  * ids,
             struct ggml_tensor  * scale_as,
             struct ggml_tensor  * scale_b);
+
+    // hint for CPU GGML_OP_MUL_MAT_ID: skip zeroing output rows where ids < 0 (safe when consumer also checks ids < 0)
+    GGML_API void ggml_mul_mat_id_set_skip_zero(
+            struct ggml_tensor * a,
+            bool                 skip_zero);
 
     // A: m columns, n rows,
     // B: p columns, n rows,
